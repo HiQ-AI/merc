@@ -1,10 +1,19 @@
 # Merc
 
-同时运行多个本地 Claude Code 会话，不用切换终端就能收发消息。
+从另一个 Agent 或终端统一调度多个跨仓库、跨 worktree 的本地长驻 Claude Code 会话，并通过共享消息板收发进度与中途拍板。
 
 [English](README.md)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![CI](https://github.com/HiQ-AI/merc/actions/workflows/ci.yml/badge.svg)](https://github.com/HiQ-AI/merc/actions/workflows/ci.yml)
+
+## 适用场景
+
+- **跨仓库 / 多 worktree 并行开发。** 每个目标目录起一个具名会话，各自只加载本仓库的 `CLAUDE.md`、项目记忆和 hooks，不污染主控上下文。
+- **外部或跨框架主控调度。** 当主控没有 Claude Code 原生 `SendMessage` 时（例如 Codex、Cursor、Antigravity 或终端脚本），用 `merc send` / `wait` 派活收口；工作会话中途需要提问拍板时直接 `merc msg ask` 阻塞等答复（不必结束当前轮次），用 `merc msg post` 报进度，主控通过一条 `merc msg watch` 同时收中途消息和会话结束事件。
+- **长任务不断线、可断点续跑。** 会话托管在 `tmux`（或 Windows Terminal）中，遇临时断连或 HTTP 5xx 自动重试，重启后用 `merc resume` 续接原对话。
+- **同一台机器多个主控隔离。** 所有命令带 `--owner <controller-id>`，各主控只列出、通知和清理自己创建的会话。
+
+**不需要用 Merc 的情况：** 单仓库的快速修改，或在单个 Claude Code 会话内就能完成的短时子任务（直接用原生子代理即可）。
 
 ## 主要功能
 
@@ -30,15 +39,28 @@ irm https://download.hiq.earth/cli/merc/latest/install.ps1 | iex
 
 将 `~/.local/bin` 加入 `PATH`，运行 `merc version`。安装器会将技能写入 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc/`，保留已有非空 `SKILL.md`。用 `merc skill install [目录]` 安装到指定目录。
 
-在 macOS / Linux 上，准备好 `tmux`、`jq` 和 `uuidgen`，登录 Claude Code 2.1.332 或更高版本，在可信项目目录中运行：
+在 macOS / Linux 上，准备好 `tmux`、`jq` 和 `uuidgen`，登录 Claude Code 2.1.332 或更高版本，确保目标目录已被 Claude Code 信任，然后跑通一次完整调度：
 
 ```sh
 owner=$(uuidgen)
-merc --owner "$owner" open "review-$owner" .
+
+# 1. 在目标仓库启动具名会话，并绑定当前主控
+merc --owner "$owner" --controller lead open worker-a /path/to/repo
+
+# 2. 确认会话就绪后派发任务
+merc --owner "$owner" send worker-a "Review PR #42 and report findings"
+
+# 3. 统一等待中途提问/进度或会话停机终态
+merc --owner "$owner" msg watch --for lead --after 0 --worker worker-a:0
+# （若只等该会话结束：merc --owner "$owner" wait worker-a）
+
+# 4. 读取输出；确认空闲且任务完成后关闭
+merc --owner "$owner" read worker-a
 merc --owner "$owner" list
+merc --owner "$owner" close worker-a
 ```
 
-用 `tmux -L merc attach -t "review-$owner"` 查看会话。任务完成、会话空闲后，运行 `merc --owner "$owner" close "review-$owner"` 关闭。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
+需要随时切进终端查看时，执行 `tmux -L merc attach -t worker-a`。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
 
 ## 与 AI Agent 配合使用
 
