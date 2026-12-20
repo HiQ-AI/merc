@@ -1,10 +1,19 @@
 # Merc
 
-Run several local Claude Code sessions side by side and exchange messages without switching terminals.
+Orchestrate long-lived local Claude Code workers across repositories and worktrees from another agent or terminal, with a shared message board.
 
 [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![CI](https://github.com/HiQ-AI/merc/actions/workflows/ci.yml/badge.svg)](https://github.com/HiQ-AI/merc/actions/workflows/ci.yml)
+
+## When to Use
+
+- **Parallel work across repos or worktrees.** Open one named worker per directory so each session loads its own `CLAUDE.md`, project memory, and hooks without mixing context into your main conversation.
+- **External or cross-framework orchestration.** Drive local Claude Code workers from controllers that lack Claude Code's native `SendMessage` (such as Codex, Cursor, Antigravity, or a terminal script). Workers report progress with `merc msg post`, ask for decisions mid-turn with `merc msg ask` without ending their turn, and you receive both messages and worker stops in one `merc msg watch`.
+- **Long-running sessions that survive disconnects.** Workers live in `tmux` (or Windows Terminal). Transient disconnects and HTTP 5xx responses trigger session-level retries, and `merc resume` picks up the same conversation after a restart.
+- **Multiple controllers on one machine.** Pass `--owner <controller-id>` so each controller lists, messages, and cleans up only its own workers.
+
+**When you don't need Merc:** single-repo quick edits, or short-lived subagents running inside one Claude Code session.
 
 ## Highlights
 
@@ -30,15 +39,28 @@ Fallback: [GitHub Releases](https://github.com/HiQ-AI/merc/releases/latest). Set
 
 Add `~/.local/bin` to `PATH` and run `merc version`. The installer puts the skill in `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc/` and preserves any nonempty `SKILL.md`. Use `merc skill install [directory]` to choose another destination.
 
-On macOS / Linux, install `tmux`, `jq` and `uuidgen`, sign in to Claude Code 2.1.332 or later, then run this in a trusted project directory:
+On macOS / Linux, install `tmux`, `jq` and `uuidgen`, sign in to Claude Code 2.1.332 or later, then run a full controller flow (make sure the target directory is already trusted by Claude Code):
 
 ```sh
 owner=$(uuidgen)
-merc --owner "$owner" open "review-$owner" .
+
+# 1. Start a named worker bound to this controller
+merc --owner "$owner" --controller lead open worker-a /path/to/repo
+
+# 2. Send a task once the worker is ready for input
+merc --owner "$owner" send worker-a "Review PR #42 and report findings"
+
+# 3. Wait for mid-turn messages/questions or worker completion
+merc --owner "$owner" msg watch --for lead --after 0 --worker worker-a:0
+# (or wait only for this worker to stop: merc --owner "$owner" wait worker-a)
+
+# 4. Inspect output and list/close when finished and idle
+merc --owner "$owner" read worker-a
 merc --owner "$owner" list
+merc --owner "$owner" close worker-a
 ```
 
-Attach with `tmux -L merc attach -t "review-$owner"`. When the worker is idle and finished, run `merc --owner "$owner" close "review-$owner"`. On Windows, start with `merc help`. See the [manual](docs/manual).
+Attach visually at any time with `tmux -L merc attach -t worker-a`. On Windows, start with `merc help`. See the [manual](docs/manual).
 
 ## Use with AI Agents
 
