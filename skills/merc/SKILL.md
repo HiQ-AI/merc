@@ -1,12 +1,17 @@
 ---
 name: merc
 description: Manage local Claude Code CLI workers with merc. Use whenever the user mentions merc, asks to open/resume/compact/clear/close local terminal agents, or needs additional CLI sessions for delegation. Enforce controller ownership, explicit authorized unattended permissions, readiness checks, and safe cleanup. Not for Claude Desktop session management, API agents, remote hosts, or changing global Claude settings.
-compatibility: macOS with tmux, jq and Bash, or Windows 11 with PowerShell 7.2+; installed merc and Claude Code 2.1.332+; native ListAgents/SendMessage for discovery and messaging.
+compatibility: macOS / Linux with tmux, jq and Bash, or Windows 11 with PowerShell 7.2+; installed merc and Claude Code 2.1.332+; supports both native ListAgents/SendMessage and external-controller merc send/wait/msg workflows.
 ---
 
 # merc
 
-Use the installed CLI to manage terminal workers. A skill teaches the workflow; it does not replace the executable or grant permissions. Use native `ListAgents` and `SendMessage` for discovery, task dispatch and completion notifications. Do not substitute Desktop sessions, arbitrary terminal keystrokes, background/print-mode agents, or a new orchestration service.
+Use the installed CLI to manage local terminal workers. A skill teaches the workflow; it does not replace the executable or grant permissions. Do not substitute Desktop sessions, arbitrary terminal keystrokes, background/print-mode agents, or a new orchestration service.
+
+Two controller paths are supported:
+
+1. **Inside Claude Code (native `ListAgents` / `SendMessage` available):** use native discovery, task dispatch and completion notifications.
+2. **External / cross-framework controllers (Codex, Cursor, Antigravity, scripts without `SendMessage`):** launch with `--owner <id> --controller <lead>`, dispatch with `merc --owner <id> send`, read output with `merc --owner <id> read`, and receive mid-turn `msg ask`/`post` plus worker stops through `merc --owner <id> msg watch` (or `merc --owner <id> wait`).
 
 ## Establish this controller's ownership
 
