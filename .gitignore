@@ -1,0 +1,2 @@
+# Generated probes, executables and per-run scratch data are not source assets.
+/docs/tmp/

@@ -1,0 +1,604 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+state_root="$HOME/.local/state/merc"
+default_dir=$(pwd -P)
+fail() { printf 'merc: %s\n' "$*" >&2; exit 1; }
+has_controls() { [[ "$1" == *[[:cntrl:]]* ]]; }
+is_uuid() { [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
+retry_failure() {
+  local state=$1 input id error details now timestamp file
+  local -a attempts=() delays=(30 60 120)
+  input=$(jq -c .)
+  id=$(jq -r .session_id <<< "$input")
+  error=$(jq -r .error <<< "$input")
+  case "$error" in
+    server_error) ;;
+    unknown)
+      details=$(jq -r '[.error_details, .last_assistant_message] | map(select(type == "string")) | join("\n")' <<< "$input")
+      [[ "$details" =~ Connection\ lost\ mid-response|Connection\ dropped|Connection\ error|Request\ timed\ out|Request\ timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|stale_connection ]] || return 0 ;;
+    *) return 0 ;;
+  esac
+  is_uuid "$id" || return 0
+  file="$state/retry-$id"
+  mkdir "$file.lock" 2>/dev/null || return 0
+  trap 'rmdir "$file.lock"' EXIT
+  now=$(/bin/date +%s)
+  if [[ -f "$file" ]]; then
+    while IFS= read -r timestamp; do
+      if (( now - timestamp < 600 )); then attempts+=("$timestamp"); fi
+    done < "$file"
+  fi
+  local count=${#attempts[@]}
+  (( count < 3 )) || exit 0
+  printf '%s\n' "${attempts[@]+"${attempts[@]}"}" "$now" > "$file"
+  rmdir "$file.lock"
+  trap - EXIT
+  sleep "${delays[count]}"
+  printf '上一轮因 API 错误中断（%s），从中断处继续。\n' "$error" >&2
+  exit 2
+}
+
+if [[ ${1:-} == --internal-retry && $# -eq 2 ]]; then retry_failure "$2"; exit 0; fi
+
+record_stop() {
+  local state=$1 name=$2 input prev=0 seq now tmp file="$1/turn-$2.json"
+  input=$(jq -c .)
+  if [[ -f "$file" ]]; then
+    prev=$(jq -r '.seq // 0' "$file" 2>/dev/null || printf '0')
+  fi
+  [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
+  seq=$((prev + 1))
+  now=$(/bin/date +%s)
+  tmp="$file.tmp.$$"
+  jq -n --arg name "$name" --argjson seq "$seq" --argjson timestamp "$now" --argjson input "$input" '
+    {
+      name: $name,
+      session_id: ($input.session_id // ""),
+      timestamp: $timestamp,
+      seq: $seq,
+      last_assistant_message: ($input.last_assistant_message // ""),
+      transcript_path: ($input.transcript_path // "")
+    }
+  ' > "$tmp"
+  mv -f -- "$tmp" "$file"
+}
+
+if [[ ${1:-} == --internal-stop && $# -eq 3 ]]; then record_stop "$2" "$3"; exit 0; fi
+
+validate_open_args() {
+  shift # name
+  if [[ $# -gt 0 ]] && is_uuid "$1"; then shift; fi # resume: optional Claude session ID
+  if [[ $# -gt 0 && "$1" != -- ]]; then shift; fi # optional directory
+  if [[ $# -gt 0 ]]; then
+    [[ "$1" == -- ]] || fail 'extra Claude arguments must follow --'
+    shift
+  fi
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --name|--name=*|--print|--print=*|--bg|--bg=*|--background|--background=*)
+        fail 'reserved Claude mode/name argument; print/background and name overrides are not allowed' ;;
+      --resume|--resume=*|--continue|--continue=*|--session-id|--session-id=*|--fork-session|--fork-session=*)
+        fail 'reserved Claude session argument; merc assigns the session ID (use merc resume)' ;;
+      --settings|--settings=*) fail 'reserved Claude settings argument; merc installs session-only Stop and StopFailure hooks' ;;
+      --*) ;;
+      -?*)
+        # Includes attached values and short-option clusters, e.g. -nother, -ptext, -cp.
+        [[ "$arg" != *n* && "$arg" != *p* ]] || fail 'reserved Claude mode/name argument; print/background and name overrides are not allowed'
+        [[ "$arg" != *r* && "$arg" != *c* ]] || fail 'reserved Claude session argument; merc assigns the session ID (use merc resume)' ;;
+    esac
+  done
+}
+usage() {
+  printf '%s\n' \
+    'Usage: merc [--owner <controller-id>] [--controller <session-name>] open <name> [dir] [-- <claude args...>]' \
+    '       merc resume <name> [claude-session-uuid] [dir] [-- <claude args...>]' \
+    '       merc send <name> (<text> | --file <path> | -)' \
+    '       merc read <name> [--pane] [--json]' \
+    '       merc msg post --from NAME --to NAME [--kind post|info|done] BODY' \
+    '       merc msg ask --from NAME --to NAME [--timeout SEC] [--notify] BODY' \
+    '       merc msg reply --from NAME --to-msg ID BODY  (BODY: text, --file PATH or -)' \
+    '       merc msg inbox --for NAME [--after SEQ]' \
+    '       merc msg watch --for NAME [--after SEQ] [--timeout SEC] [--worker NAME[:SEQ]]...' \
+    '       merc msg log [--limit 20]' \
+    '       merc wait <name> [--after <seq>] [--timeout <sec>] [--json]' \
+    '       merc clear <name>' \
+    '       merc compact <name> [instructions]' \
+    '       merc close <name>' \
+    '       merc list' \
+    '' \
+    'Use --owner <controller-id> before any command, including list/resume/send/read/wait/clear/compact/close.' \
+    'Each owner has a separate state namespace; use a fresh stable ID for this controller.' \
+    'Without --owner only legacy unscoped records are addressable; agents must always pass --owner.' \
+    'Owner IDs are non-secret labels, not authentication or a hostile-process security boundary.' \
+    'Only sessions opened by merc are addressable on the merc tmux socket.' \
+    'list STATE: open = Claude CLI runs in the owned pane; exited = pane remains, Claude does not;' \
+    '  closed = session is gone; unverified = the pane could not be inspected. busy/idle comes from ListAgents.' \
+    'Check ListAgents first: use clear/compact/close ONLY on idle sessions.' \
+    'The tool does not infer model idleness from terminal output.' \
+    'clear discards the active conversation context; compact summarizes it and may incur model costs.' \
+    'close ends the owned terminal session; do not use it on active work.' \
+    'Names: 1-64 ASCII letters/digits/dots/underscores/hyphens, starting alphanumeric.' \
+    "Default directory: $default_dir" \
+    'Directory must already be trusted; otherwise Claude pauses at its native workspace-trust prompt.' \
+    'Launch: claude -n <name> --session-id <uuid> [extra args...] (uses your own Claude settings)' \
+    'resume reopens a closed session in a new tmux session: claude -n <name> --resume <uuid>.' \
+    'Without a UUID it uses the one recorded by open; a UUID adopts a session merc never opened.' \
+    'Session selection (--resume/--continue/--session-id/--fork-session, -r/-c) is reserved.' \
+    'No permission mode is forced; pass one explicitly after -- if wanted.' \
+    'open/resume defaults: local Claude model, --effort medium --autocompact 472k. Override after -- (e.g. -- --model opus).' \
+    'Adds session-only Stop and StopFailure retry hooks; --settings is reserved.' \
+    '--controller <session-name> on open/resume tells the worker to report decisions and blockers' \
+    '  to that session via SendMessage (or owner-scoped msg ask/post when unavailable).' \
+    'Print/background modes and overriding -n/--name are rejected, including attached/clustered forms.' \
+    'compact instructions must be one line; no arbitrary terminal-command subcommand.'
+}
+
+base_env=("HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "SHELL=${SHELL:-/bin/zsh}" "PATH=$PATH")
+pool_tmux() { /usr/bin/env -i "${base_env[@]}" "TERM=${TERM:-xterm-256color}" LC_ALL=C tmux -L merc -f /dev/null "$@"; }
+
+read_record() {
+  [[ -f "$1" && ! -L "$1" ]] || fail 'unsafe state entry'
+  { IFS= read -r sid; IFS= read -r dir; IFS= read -r uuid || true; IFS= read -r launch_id || true; } < "$1"
+  [[ "$sid" != [A-Za-z0-9]* ]] || fail '旧 iTerm 记录，请手动关 tab，再移除对应记录'
+  [[ "$sid" =~ ^\$[0-9]+$ ]] && is_uuid "$launch_id" || fail 'invalid tmux session record'
+}
+
+read_panes() {
+  panes=$(pool_tmux list-panes -a -F '#{session_id} #{pane_id} #{pane_dead} #{pane_pid} #{session_windows} #{window_panes} #{MERC_LAUNCH}' 2>&1) ||
+    case "$panes" in
+      'no server running on '*|'error connecting to '*'(No such file or directory)'|'no sessions') panes= ;;
+      *) fail "$panes" ;;
+    esac
+}
+
+session_status() {
+  local id dead pid marker process windows pane_count
+  status=closed
+  while read -r id pane dead pid windows pane_count marker; do
+    [[ "$id" == "$sid" && "$marker" == "$launch_id" ]] || continue
+    status=unverified
+    [[ "$windows" == 1 && "$pane_count" == 1 ]] || return 0
+    if [[ "$dead" == 1 ]]; then
+      status=exited
+    elif process=$(/bin/ps -p "$pid" -o comm=); then
+      case "$process" in claude|*/claude) status=open ;; *) status=exited ;; esac
+    fi
+    return 0
+  done <<< "$panes"
+}
+
+owner=
+controller=
+while [[ $# -gt 0 && ( "$1" == --owner || "$1" == --controller ) ]]; do
+  if [[ "$1" == --controller ]]; then
+    [[ -z "$controller" ]] || fail 'duplicate --controller'
+    [[ $# -ge 2 && -n "$2" ]] || fail '--controller needs the controlling session name'
+    controller=$2; shift 2
+    [[ ${#controller} -le 64 ]] && ! has_controls "$controller" || fail 'invalid controller name; use one line of at most 64 characters'
+    continue
+  fi
+  [[ -z "$owner" ]] || fail 'duplicate --owner'
+  [[ $# -ge 2 ]] || fail '--owner needs a controller ID'
+  owner=$2; shift 2
+  [[ ${#owner} -le 64 && "$owner" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail 'invalid owner ID; use 1-64 ASCII letters/digits/dots/underscores/hyphens, starting alphanumeric'
+  owner=$(printf '%s' "$owner" | /usr/bin/tr 'A-Z' 'a-z')
+done
+[[ $# -gt 0 ]] || { usage; exit 2; }
+action=$1; shift
+case "$action" in
+  help|-h|--help) usage; exit 0 ;;
+  open|resume) [[ $# -ge 1 ]] || fail "$action needs a name" ;;
+  clear|close) [[ $# -eq 1 ]] || fail "$action needs exactly one name" ;;
+  compact) [[ $# -ge 1 && $# -le 2 ]] || fail 'compact needs name and optional one-line instructions' ;;
+  send) [[ $# -ge 2 ]] || fail 'send needs name and message (or --file <path> or -)' ;;
+  read) [[ $# -ge 1 ]] || fail 'read needs a name' ;;
+  msg) ;;
+  wait) [[ $# -ge 1 ]] || fail 'wait needs a name' ;;
+  list) [[ $# -eq 0 ]] || fail 'list takes no arguments' ;;
+  *) usage >&2; exit 2 ;;
+esac
+if [[ "$action" == open || "$action" == resume ]]; then validate_open_args "$@"; fi
+
+private_state_dir() {
+  local path=$1
+  [[ ! -L "$path" ]] || fail 'state directory must not be a symlink'
+  mkdir -p "$path"
+  [[ -O "$path" ]] || fail 'state directory belongs to another user'
+  chmod 700 "$path"
+}
+private_state_dir "$state_root"
+state=$state_root
+if [[ -n "$owner" ]]; then
+  private_state_dir "$state_root/owners"
+  state="$state_root/owners/owner-$owner.state"
+  private_state_dir "$state"
+fi
+
+msg_rows() {
+  jq -Rsc 'split("\n")[:-1] | map(fromjson)' < "$board"
+}
+
+msg_append() (
+  set -e
+  local tries=0 prev=0 row
+  until mkdir "$state/.msg.lock" 2>/dev/null; do
+    (( ++tries < 200 )) || fail 'message lock busy'
+    sleep .03
+  done
+  trap 'rmdir "$state/.msg.lock"' EXIT
+  if [[ -s "$board" ]]; then prev=$(tail -n 1 "$board" | jq -er .seq); fi
+  row=$(printf '%s' "$draft" | jq -c --argjson seq "$((prev + 1))" '.seq=$seq | .created_at=(now|floor)')
+  printf '%s\n' "$row" >> "$board"
+  rmdir "$state/.msg.lock"
+  trap - EXIT
+  printf '%s\n' "$row" | jq -c 'del(.body) | if .reply_to==null then del(.reply_to) else . end'
+)
+
+msg() {
+  local op=${1:-} board="$state/messages.jsonl" from= to= recipient= reply= kind=post after=0 limit=20 timeout=600 notify=false
+  local spec worker base sent count=0 i file= body= draft id seq result events turn start
+  local -a workers bases
+  case "$op" in
+    watch) timeout=3600 ;;
+    post|ask|reply|inbox|log) ;;
+    *) fail 'msg needs post, ask, reply, inbox, watch or log' ;;
+  esac
+  shift
+  while (( $# )); do
+    case "$op:$1" in
+      ask:--notify) notify=true; shift; continue ;;
+      *:--*) [[ $# -ge 2 && -n "$2" ]] || fail "$1 needs a value" ;;
+      *) break ;;
+    esac
+    case "$op:$1" in
+      post:--from|ask:--from|reply:--from) from=$2 ;;
+      post:--to|ask:--to) to=$2 ;;
+      reply:--to-msg) reply=$2 ;;
+      post:--kind) kind=$2; [[ $kind =~ ^(post|info|done)$ ]] || fail 'invalid kind' ;;
+      inbox:--for|watch:--for) recipient=$2 ;;
+      inbox:--after|watch:--after|ask:--timeout|watch:--timeout|log:--limit)
+        [[ $2 =~ ^[0-9]+$ ]] || fail "$1 needs a non-negative integer"
+        printf -v "${1#--}" '%d' "$((10#$2))" ;;
+      watch:--worker)
+        spec=$2; worker=${spec%%:*}
+        [[ ${#worker} -le 64 && $worker =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail 'invalid worker'
+        sent="$state/sent-$worker.seq"; turn="$state/turn-$worker.json"
+        if [[ $spec == *:* ]]; then base=${spec#*:}
+        elif [[ -s $sent ]]; then base=$(<"$sent")
+        elif [[ -s $turn ]]; then base=$(jq -r .seq "$turn")
+        else base=0; fi
+        [[ $base =~ ^[0-9]+$ ]] || fail 'invalid worker sequence'
+        workers[count]=$turn; bases[count]=$base; count=$((count+1)) ;;
+      post:--file|ask:--file|reply:--file) file=$2; shift 2; break ;;
+      *) fail "unknown msg $op option: $1" ;;
+    esac
+    shift 2
+  done
+  [[ ! -L $board ]] || fail 'unsafe message file'
+  : >> "$board"
+  case "$op" in
+    log|inbox|watch)
+      (( $# == 0 )) || fail 'unexpected message argument'
+      if [[ $op == log ]]; then
+        msg_rows | jq -c --arg owner "$owner" --argjson n "$limit" '{owner:$owner,messages:.[([length-$n,0]|max):]}'
+        return
+      fi
+      [[ -n $recipient ]] || fail '--for required' ;;
+    *)
+      [[ -n $from ]] || fail '--from required'
+      if [[ $op == reply ]]; then
+        [[ -n $reply ]] || fail '--to-msg required'
+        to=$(msg_rows | jq -er --arg id "$reply" '.[] | select(.id==$id) | .from') || fail 'message not found'
+      fi
+      [[ -n $to && ! ( $op == ask && $to == all ) ]] || fail 'invalid or missing --to'
+      [[ $op == post ]] || kind=$op
+      if [[ -n $file ]]; then
+        (( $# == 0 )) || fail 'expected one body'
+        body=$(jq -Rs . < "$file")
+      else
+        (( $# == 1 )) || fail 'expected one body'
+        if [[ $1 == - ]]; then body=$(jq -Rs .); else body=$(printf '%s' "$1" | jq -Rs .); fi
+      fi
+      id=$(uuidgen)
+      draft=$(printf '%s' "$body" | jq -c --arg id "$id" --arg from "$from" --arg to "$to" --arg kind "$kind" --arg reply "$reply" '
+        {seq:0,id:$id,kind:$kind,from:$from,to:$to,reply_to:(if $reply=="" then null else $reply end),body:.}')
+      result=$(msg_append)
+      if [[ $op != ask ]]; then
+        printf '%s\n' "$result"
+        return
+      fi
+      seq=$(jq -r .seq <<< "$result")
+      if $notify; then osascript -e 'display notification "New question" with title "merc"' >/dev/null 2>&1 || true; fi ;;
+  esac
+  start=$(jq -n now)
+  while true; do
+    if [[ $op == ask ]]; then
+      result=$(msg_rows | jq -c --arg id "$id" --argjson seq "$seq" 'first(.[] | select(.reply_to==$id)) | {ask_id:$id,ask_seq:$seq,reply_id:.id,reply_seq:.seq,from,body,created_at}')
+    else
+      result=$(msg_rows | jq -c --arg owner "$owner" --arg to "$recipient" --arg op "$op" --argjson after "$after" '
+        map(select(.seq>$after and (.to==$to or .to=="all"))) | {owner:$owner,messages:.} |
+        if $op=="inbox" then .+{for:$to} else select(.messages|length>0)+{source:"bus"} end')
+    fi
+    if [[ -n $result ]]; then printf '%s\n' "$result"; return; fi
+    events=
+    for ((i=0; i<count; i++)); do
+      turn=${workers[i]}
+      if [[ -s $turn ]]; then events+=$(jq -c --arg base "${bases[i]}" 'select(.seq>($base|tonumber))' "$turn"); fi
+    done
+    if [[ -n $events ]]; then
+      printf '%s' "$events" | jq -sc --arg owner "$owner" '{source:"merc",owner:$owner,events:.}'
+      return
+    fi
+    if (( timeout > 0 )) && jq -ne --argjson start "$start" --argjson timeout "$timeout" 'now-$start >= $timeout' >/dev/null; then
+      if [[ $op == ask ]]; then printf '{"error":"timeout","ask_id":"%s","ask_seq":%s}\n' "$id" "$seq" >&2; fi
+      exit 124
+    fi
+    sleep .5
+  done
+}
+
+if [[ $action == msg ]]; then msg "$@"; exit 0; fi
+lock="$state/.lock"
+mkdir "$lock" 2>/dev/null || fail 'another merc command is active (or its lock needs inspection)'
+trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ "$action" == list ]]; then
+  printf 'NAME\tSTATE\tSESSION_ID\tCLAUDE_SESSION\tDIRECTORY\n'
+  shopt -s nullglob
+  records=("$state"/*.session)
+  [[ ${#records[@]} -gt 0 ]] || exit 0
+  read_panes
+  for record in "${records[@]}"; do
+    read_record "$record"
+    session_status
+    name=${record##*/}; printf '%s\t%s\t%s\t%s\t%s\n' "${name%.session}" "$status" "$sid" "${uuid:--}" "$dir"
+  done
+  exit 0
+fi
+
+name=$1; shift
+[[ ${#name} -le 64 && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail 'invalid session name; see help'
+record="$state/$name.session"
+[[ ! -L "$record" ]] || fail 'state record must not be a symlink'
+if [[ "$action" == open || "$action" == resume ]]; then
+  recorded_dir=; recorded_uuid=
+  if [[ -e "$record" ]]; then
+    read_record "$record"
+    recorded_dir=$dir; recorded_uuid=$uuid
+    read_panes
+    session_status
+    [[ "$status" == closed ]] || fail "name '$name' is already open or unverified; use list/close before reusing it"
+    [[ "$action" == resume ]] || fail "'$name' has a stale record at $record; resume it, or inspect/remove that record before reusing the name (no terminal touched)"
+  fi
+  uuid=
+  if [[ "$action" == resume ]]; then
+    if [[ $# -gt 0 ]] && is_uuid "$1"; then uuid=$1; shift; else uuid=$recorded_uuid; fi
+    [[ -n "$uuid" ]] || fail "no Claude session recorded for '$name'; pass the session UUID to adopt one"
+    is_uuid "$uuid" || fail 'invalid recorded Claude session ID'
+  else
+    uuid=$(/usr/bin/uuidgen) || fail 'cannot generate a session ID'
+  fi
+  uuid=$(printf '%s' "$uuid" | /usr/bin/tr 'A-F' 'a-f')
+  dir=${recorded_dir:-$default_dir}
+  if [[ $# -gt 0 && "$1" != -- ]]; then dir=$1; shift; fi
+  if [[ $# -gt 0 ]]; then
+    [[ "$1" == -- ]] || fail 'extra Claude arguments must follow --'
+    shift
+  fi
+  claude_args=("$@")
+  has_effort=false
+  has_autocompact=false
+  for arg in "${claude_args[@]+"${claude_args[@]}"}"; do
+    case "$arg" in
+      --effort|--effort=*) has_effort=true ;;
+      --autocompact|--autocompact=*) has_autocompact=true ;;
+    esac
+  done
+  [[ "$has_effort" == true ]] || claude_args+=(--effort medium)
+  [[ "$has_autocompact" == true ]] || claude_args+=(--autocompact 472k)
+  if [[ -n "$controller" ]]; then
+    prompt_file="$state/controller-$name.md"
+    fallback='直接把问题和需要拍板的选项写在最终回复里结束本轮'
+    if [[ -n "$owner" ]]; then
+      printf -v target '%q' "$controller"
+      fallback="中途提问或请主控拍板用 merc --owner $owner msg ask --from $name --to $target \"...\"，发进展用 merc --owner $owner msg post --from $name --to $target \"...\"，最终仍把结论写进回复结束本轮"
+    fi
+    cat > "$prompt_file" <<CONTROLLER_PROMPT
+你是主控会话「${controller}」派出的工作会话。主控是你的直接上级，任务、范围和决定由主控通过会话间消息下达。需要决定、确认、有异议或受阻时，优先用 SendMessage 报给「${controller}」（若当前环境无 SendMessage 或找不到该会话，${fallback}），不要向用户提问，也不要停下来等用户回复；用户不在你的会话里操作。权限弹窗和内置安全规则照常适用。工作规矩（主控验收时逐条对照 diff，违反的直接打回）：
+1. 范围：只做主控交代的事，做完就报，不另找活，不顺手重构，也不写没人要的文档、脚本或计划。
+2. 不过度设计：用现成的原生能力和成熟依赖，不为假想的将来加抽象层、配置项、开关、兼容层、适配器或框架；一处用到的逻辑不拆成通用模块；能删的代码先删。
+3. 不过度防御：只在真实外部边界校验（外部接口返回、模型生成的工具参数、用户材料、权限边界）。对自己的配置、自己部署的文件、内部调用不重复校验，不加属主、大小、字符集、交叉一致性检查。错误抛出，或去掉凭据后原样返回，不吞成统一话术。不加兜底分支、默认值回退、重试封顶或多种写法的回退解析。判断标准：删掉这一行会出现哪个真实故障，说不出就删。
+4. 不过度测试：不新增测试文件，除非主控明确要；不写同义断言、参数矩阵、为测试另造的 mock 或夹具；验证用现有入口跑一次能证明行为的最短路径。
+5. 不过度验证：同一事实核过一次就引用，不换角度反复核，不为求稳额外加验收项、门槛或等待；确定性失败改做法，不原样重跑。
+6. 代码不写注释；代码、PR、issue 和汇报里都不写免责条款、限制声明或“未验证/仅供参考”之类的铺垫。真有没做的事，一句话说清哪件没做。
+7. 审查只用能复现、或能从源码确定的缺陷退回，并给出触发条件和影响；“尚未排除”“未证明不可能”记成非阻断备注；改动放宽了限制不算问题。
+8. 汇报：先结论，再给关键证据（提交号、回执、原始输出）；不复述过程，不列计划，不写“我将……”，不重复已知状态，不问“是否需要”。
+9. 本机只做编辑和 git：不在本机构建或跑测试（Maven、Gradle、npm/Vite build、Docker 构建），不起虚拟机或容器（colima、lima、docker），不跑浏览器自动化（Playwright），不起数据库、缓存、对象存储等测试依赖，也不跑重计算。构建交给 PR 的 CI，行为验证在 UAT 环境或集群上做，每件事验一次。
+10. 生产共享入口（网关、ingress）和生产 Helm release 不动：不跑 helm upgrade 或 rollback；生产变更先报主控，经主控确认再做。
+CONTROLLER_PROMPT
+    claude_args+=(--append-system-prompt-file "$prompt_file")
+    [[ "$action" == open ]] || claude_args+=(--system-prompt-snapshot off)
+  fi
+  ! has_controls "$dir" || fail 'directory must not contain control characters'
+  [[ -d "$dir" ]] || fail "directory does not exist: $dir"
+  dir=$(cd -- "$dir" && pwd -P)
+  if [[ "$action" == resume ]]; then
+    # Claude keys transcripts by working directory; resuming elsewhere finds nothing.
+    project=$(printf '%s' "$dir" | /usr/bin/sed 's/[^A-Za-z0-9]/-/g')
+    transcript="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project/$uuid.jsonl"
+    [[ -f "$transcript" ]] || fail "no transcript for session $uuid under $dir; check the UUID and directory"
+  fi
+  launcher=$(command -v claude) || fail 'claude is not on PATH'
+  [[ -x "$launcher" && "$launcher" == /* ]] || fail 'claude must resolve to an executable absolute path'
+  session_flag=--session-id; [[ "$action" == open ]] || session_flag=--resume
+  settings="$state/settings-$name.json"
+  self=$(cd -- "$(dirname -- "$0")" && pwd -P)/${0##*/}
+  jq -n --arg self "$self" --arg state "$state" --arg name "$name" '
+    {hooks:{
+      Stop:[{hooks:[{
+        type:"command",
+        command:("/bin/bash " + ($self | @sh) + " --internal-stop " + ($state | @sh) + " " + ($name | @sh)),
+        timeout:10
+      }]}],
+      StopFailure:[{matcher:"server_error|unknown",hooks:[{
+        type:"command", command:"/bin/bash", args:[$self,"--internal-retry",$state], asyncRewake:true, timeout:150
+      }]}]
+    }}
+  ' > "$settings.tmp"
+  mv -f -- "$settings.tmp" "$settings"
+  claude_args+=(--settings "$settings")
+  launch_id=$(/usr/bin/uuidgen)
+  launch_args=(new-session -dP -F '#{session_id}' -s "$name" -c "$dir" -e "MERC_LAUNCH=$launch_id"
+    /bin/sh -c 'exec /usr/bin/env -i "TERM=$TERM" "$@"' merc
+    "${base_env[@]}" "${SHELL:-/bin/zsh}" -lic 'exec "$@"'
+    merc "$launcher" -n "$name" "$session_flag" "$uuid" "${claude_args[@]}")
+  for i in "${!launch_args[@]}"; do
+    case "${launch_args[i]}" in *\;) launch_args[i]=${launch_args[i]%;}'\;' ;; esac
+  done
+  sid=$(pool_tmux "${launch_args[@]}" \; set-window-option remain-on-exit on)
+  printf '%s\n%s\n%s\n%s\n' "$sid" "$dir" "$uuid" "$launch_id" > "$record"
+  [[ "$action" == open ]] && verb=Opened || verb=Resumed
+  printf '%s %s\t%s\t%s\t%s\n' "$verb" "$name" "$sid" "$uuid" "$dir"
+  exit 0
+fi
+
+[[ -f "$record" ]] || fail "'$name' is not owned by merc (no state record)"
+read_record "$record"
+turn_file="$state/turn-$name.json"
+sent_seq_file="$state/sent-$name.seq"
+
+if [[ "$action" == read ]]; then
+  want_pane=false
+  want_json=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --pane) want_pane=true; shift ;;
+      --json) want_json=true; shift ;;
+      *) fail "unknown read option: $1" ;;
+    esac
+  done
+  if [[ "$want_pane" == true ]]; then
+    read_panes
+    session_status
+    case "$status" in
+      closed) fail "'$name' was closed outside merc; recorded ID is stale" ;;
+      unverified) fail "cannot inspect '$name' terminal or it has additional windows or panes" ;;
+    esac
+    pool_tmux capture-pane -p -t "$pane" -S -100
+    exit 0
+  fi
+  [[ -f "$turn_file" ]] || fail "no completed turn recorded for '$name'"
+  if [[ "$want_json" == true ]]; then
+    cat -- "$turn_file"
+  else
+    jq -r '.last_assistant_message // ""' "$turn_file"
+  fi
+  exit 0
+fi
+
+if [[ "$action" == wait ]]; then
+  after_seq=
+  timeout=
+  want_json=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --after)
+        [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || fail '--after needs a non-negative integer'
+        after_seq=$2; shift 2 ;;
+      --timeout)
+        [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || fail '--timeout needs a non-negative integer'
+        timeout=$2; shift 2 ;;
+      --json) want_json=true; shift ;;
+      *) fail "unknown wait option: $1" ;;
+    esac
+  done
+  if [[ -z "$after_seq" ]]; then
+    if [[ -f "$sent_seq_file" ]]; then
+      IFS= read -r after_seq < "$sent_seq_file" || after_seq=0
+    elif [[ -f "$turn_file" ]]; then
+      after_seq=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
+    else
+      after_seq=0
+    fi
+    [[ "$after_seq" =~ ^[0-9]+$ ]] || after_seq=0
+  fi
+  rmdir "$lock" 2>/dev/null || true
+  trap - EXIT
+  start_ts=$(/bin/date +%s)
+  while true; do
+    if [[ -f "$turn_file" ]]; then
+      cur_seq=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
+      if [[ "$cur_seq" =~ ^[0-9]+$ ]] && (( cur_seq > after_seq )); then
+        if [[ "$want_json" == true ]]; then
+          cat -- "$turn_file"
+        else
+          jq -r '.last_assistant_message // ""' "$turn_file"
+        fi
+        exit 0
+      fi
+    fi
+    read_panes
+    session_status
+    if [[ "$status" == closed || "$status" == exited ]]; then
+      fail "'$name' exited before completing turn"
+    fi
+    if [[ -n "$timeout" ]]; then
+      elapsed=$(( $(/bin/date +%s) - start_ts ))
+      if (( elapsed >= timeout )); then
+        printf 'merc: wait timed out after %ss for %s\n' "$timeout" "$name" >&2
+        exit 124
+      fi
+    fi
+    sleep 1
+  done
+fi
+
+read_panes
+session_status
+case "$status" in
+  closed) fail "'$name' was closed outside merc; recorded ID is stale (no terminal was touched)" ;;
+  unverified) fail "cannot inspect '$name' terminal or it has additional windows or panes" ;;
+  exited) [[ "$action" == close ]] || fail "'$name' has no running Claude CLI; refusing input" ;;
+esac
+if [[ "$action" == close ]]; then
+  pool_tmux kill-session -t "$sid"
+  rm -f -- "$record" "$state/settings-$name.json" "$turn_file" "$sent_seq_file" "$state/controller-$name.md"
+elif [[ "$action" == send ]]; then
+  tmp_msg="$state/send-$name.tmp.$$"
+  trap 'rm -f -- "$tmp_msg"; rmdir "$lock" 2>/dev/null || true' EXIT
+  if [[ "$1" == --file ]]; then
+    [[ $# -eq 2 && -f "$2" ]] || fail 'send --file needs an existing file path'
+    cat -- "$2" > "$tmp_msg"
+  elif [[ "$1" == - ]]; then
+    [[ $# -eq 1 ]] || fail 'send - accepts no extra arguments'
+    cat > "$tmp_msg"
+  else
+    [[ $# -eq 1 ]] || fail 'send accepts exactly one message argument (or --file <path> or -)'
+    printf '%s' "$1" > "$tmp_msg"
+  fi
+  [[ -s "$tmp_msg" ]] || fail 'send message is empty'
+  after_seq=0
+  if [[ -f "$turn_file" ]]; then
+    after_seq=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
+  fi
+  [[ "$after_seq" =~ ^[0-9]+$ ]] || after_seq=0
+  printf '%s\n' "$after_seq" > "$sent_seq_file"
+  pool_tmux load-buffer -b "merc-$name" "$tmp_msg" \; paste-buffer -d -p -b "merc-$name" -t "$pane"
+  sleep 0.2
+  pool_tmux send-keys -t "$pane" Enter
+  rm -f -- "$tmp_msg"
+  printf 'send submitted for %s (after_seq=%s)\n' "$name" "$after_seq"
+  exit 0
+else
+  instructions=${1:-}
+  ! has_controls "$instructions" || fail 'compact instructions must be one line without control characters'
+  command="/$action"; [[ -z "$instructions" ]] || command+=" $instructions"
+  case "$command" in *\;) command=${command%;}'\;' ;; esac
+  pool_tmux send-keys -t "$pane" -l -- "$command" \; send-keys -t "$pane" Enter
+fi
+printf '%s submitted for %s\n' "$action" "$name"
