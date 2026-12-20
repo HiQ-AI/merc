@@ -224,17 +224,27 @@ msg_rows() {
 msg_append() (
   set -e
   local tries=0 prev=0 row
+  write_row() {
+    if [[ -s "$board" ]]; then prev=$(tail -n 1 "$board" | jq -er .seq); fi
+    row=$(printf '%s' "$draft" | jq -c --argjson seq "$((prev + 1))" '.seq=$seq | .created_at=(now|floor)')
+    printf '%s\n' "$row" >> "$board"
+    printf '%s\n' "$row" | jq -c 'del(.body) | if .reply_to==null then del(.reply_to) else . end'
+  }
+  if command -v flock >/dev/null 2>&1; then
+    (
+      flock -w 6 9 || fail 'message lock busy'
+      write_row
+    ) 9>"$state/.msg.flock"
+    return
+  fi
   until mkdir "$state/.msg.lock" 2>/dev/null; do
     (( ++tries < 200 )) || fail 'message lock busy'
     sleep .03
   done
   trap 'rmdir "$state/.msg.lock"' EXIT
-  if [[ -s "$board" ]]; then prev=$(tail -n 1 "$board" | jq -er .seq); fi
-  row=$(printf '%s' "$draft" | jq -c --argjson seq "$((prev + 1))" '.seq=$seq | .created_at=(now|floor)')
-  printf '%s\n' "$row" >> "$board"
+  write_row
   rmdir "$state/.msg.lock"
   trap - EXIT
-  printf '%s\n' "$row" | jq -c 'del(.body) | if .reply_to==null then del(.reply_to) else . end'
 )
 
 msg() {
