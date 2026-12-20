@@ -14,16 +14,29 @@
 
 ## 快速开始
 
-Merc 在本机运行。macOS 用户需登录 Claude Code 2.1.332 或更高版本，并用 `brew install tmux jq` 安装依赖。在可信项目目录中启动一个评审会话：
+macOS / Linux:
 
 ```sh
-git clone https://github.com/HiQ-AI/merc.git
-owner=$(uuidgen)
-./merc/merc --owner "$owner" open "review-$owner" .
-./merc/merc --owner "$owner" list
+curl -fsSL https://github.com/HiQ-AI/merc/releases/latest/download/install.sh | sh
 ```
 
-用 `tmux -L merc attach -t "review-$owner"` 查看会话。任务完成、会话空闲后，运行 `./merc/merc --owner "$owner" close "review-$owner"` 关闭。Windows 用户在仓库目录中运行 `pwsh -File .\merc.ps1 help`，详见[手册](docs/manual)。
+Windows 11 (PowerShell 7.2+):
+
+```powershell
+irm https://github.com/HiQ-AI/merc/releases/latest/download/install.ps1 | iex
+```
+
+将 `~/.local/bin` 加入 `PATH`，运行 `merc version`。安装器会将技能写入 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc/`，保留已有非空 `SKILL.md`。用 `merc skill install [目录]` 安装到指定目录。
+
+在 macOS / Linux 上，准备好 `tmux`、`jq` 和 `uuidgen`，登录 Claude Code 2.1.332 或更高版本，在可信项目目录中运行：
+
+```sh
+owner=$(uuidgen)
+merc --owner "$owner" open "review-$owner" .
+merc --owner "$owner" list
+```
+
+用 `tmux -L merc attach -t "review-$owner"` 查看会话。任务完成、会话空闲后，运行 `merc --owner "$owner" close "review-$owner"` 关闭。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
 
 ## 与 AI Agent 配合使用
 

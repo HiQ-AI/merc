@@ -3,6 +3,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$Version = $env:VERSION ? $env:VERSION : 'dev'
+
 function Get-ConsoleHostSource {
     return @'
 using System;
@@ -574,7 +576,9 @@ function Assert-ResumeRecord([string] $Path) {
 
 function Usage {
     @'
-Usage: merc.ps1 [global options] open <name> [dir] [-- <claude args...>]
+Usage: merc.ps1 version
+       merc.ps1 skill install [directory]
+       merc.ps1 [global options] open <name> [dir] [-- <claude args...>]
        merc.ps1 [global options] resume <name> [claude-session-uuid] [dir] [-- <claude args...>]
        merc.ps1 [global options] clear <name>
        merc.ps1 [global options] compact <name> [instructions]
@@ -957,6 +961,25 @@ try {
     $action = $tokens[0]; $tokens.RemoveAt(0)
     if ($action -cin @('help', '-h', '--help')) { Usage; exit 0 }
     switch -CaseSensitive ($action) {
+        'version' {
+            if ($tokens.Count) { Fail 'version takes no arguments' }
+            $Version
+            exit 0
+        }
+        'skill' {
+            if ($tokens.Count -notin 1,2 -or $tokens[0] -cne 'install') { Fail 'usage: merc skill install [directory]' }
+            $config = $env:CLAUDE_CONFIG_DIR ? $env:CLAUDE_CONFIG_DIR : "$HOME/.claude"
+            $dest = $tokens.Count -eq 2 ? $tokens[1] : "$config/skills/merc"
+            $target = Join-Path $dest 'SKILL.md'
+            if ((Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).Length) {
+                "Kept existing $target"
+            } else {
+                New-Item -ItemType Directory -Path $dest -Force | Out-Null
+                Copy-Item -LiteralPath "$PSScriptRoot/skills/merc/SKILL.md" -Destination $target
+                "Installed $target"
+            }
+            exit 0
+        }
         { $_ -cin @('open', 'resume') } { if ($tokens.Count -lt 1) { Fail "$action needs a name" } }
         { $_ -cin @('clear', 'close', 'view') } { if ($tokens.Count -ne 1) { Fail "$action needs exactly one name" } }
         'compact' { if ($tokens.Count -lt 1 -or $tokens.Count -gt 2) { Fail 'compact needs name and optional one-line instructions' } }

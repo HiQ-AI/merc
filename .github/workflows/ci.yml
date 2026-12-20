@@ -13,3 +13,10 @@ jobs:
       - run: bash tests/arguments.bash
       - run: python3 tests/ownership.py
       - run: python3 tests/msg.py
+      - run: bash tests/install.bash
+      - shell: pwsh
+        run: |
+          $env:CLAUDE_CONFIG_DIR = $env:RUNNER_TEMP
+          if ((./merc.ps1 version) -ne 'dev') { throw 'Wrong version' }
+          ./merc.ps1 skill install
+          if (!(Test-Path "$env:RUNNER_TEMP/skills/merc/SKILL.md")) { throw 'Missing skill' }

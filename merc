@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
+VERSION=${VERSION:-dev}
 
 state_root="$HOME/.local/state/merc"
 default_dir=$(pwd -P)
@@ -94,6 +95,8 @@ validate_open_args() {
 usage() {
   printf '%s\n' \
     'Usage: merc [--owner <controller-id>] [--controller <session-name>] open <name> [dir] [-- <claude args...>]' \
+    '       merc version' \
+    '       merc skill install [directory]' \
     '       merc resume <name> [claude-session-uuid] [dir] [-- <claude args...>]' \
     '       merc send <name> (<text> | --file <path> | -)' \
     '       merc read <name> [--pane] [--json]' \
@@ -190,6 +193,22 @@ done
 action=$1; shift
 case "$action" in
   help|-h|--help) usage; exit 0 ;;
+  version)
+    [[ $# -eq 0 ]] || fail 'version takes no arguments'
+    printf '%s\n' "$VERSION"
+    exit 0 ;;
+  skill)
+    [[ ${1:-} == install && $# -le 2 ]] || fail 'usage: merc skill install [directory]'
+    dest=${2:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc}
+    target="$dest/SKILL.md"
+    if [[ -s "$target" || -L "$target" ]]; then
+      printf 'Kept existing %s\n' "$target"
+    else
+      mkdir -p -- "$dest"
+      cp "$(dirname "$0")/skills/merc/SKILL.md" "$target"
+      printf 'Installed %s\n' "$target"
+    fi
+    exit 0 ;;
   open|resume) [[ $# -ge 1 ]] || fail "$action needs a name" ;;
   clear|close) [[ $# -eq 1 ]] || fail "$action needs exactly one name" ;;
   compact) [[ $# -ge 1 && $# -le 2 ]] || fail 'compact needs name and optional one-line instructions' ;;

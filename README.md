@@ -14,16 +14,29 @@ Run several local Claude Code sessions side by side and exchange messages withou
 
 ## Quick Start
 
-Merc runs locally. On macOS, sign in to Claude Code 2.1.332 or later and install `tmux` and `jq` (`brew install tmux jq`). From a trusted project directory, start a reviewer:
+macOS / Linux:
 
 ```sh
-git clone https://github.com/HiQ-AI/merc.git
-owner=$(uuidgen)
-./merc/merc --owner "$owner" open "review-$owner" .
-./merc/merc --owner "$owner" list
+curl -fsSL https://github.com/HiQ-AI/merc/releases/latest/download/install.sh | sh
 ```
 
-Attach with `tmux -L merc attach -t "review-$owner"`. When the worker is idle and finished, run `./merc/merc --owner "$owner" close "review-$owner"`. On Windows, start with `pwsh -File .\merc.ps1 help` from the clone. See the [manual](docs/manual).
+Windows 11 (PowerShell 7.2+):
+
+```powershell
+irm https://github.com/HiQ-AI/merc/releases/latest/download/install.ps1 | iex
+```
+
+Add `~/.local/bin` to `PATH` and run `merc version`. The installer puts the skill in `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc/` and preserves any nonempty `SKILL.md`. Use `merc skill install [directory]` to choose another destination.
+
+On macOS / Linux, install `tmux`, `jq` and `uuidgen`, sign in to Claude Code 2.1.332 or later, then run this in a trusted project directory:
+
+```sh
+owner=$(uuidgen)
+merc --owner "$owner" open "review-$owner" .
+merc --owner "$owner" list
+```
+
+Attach with `tmux -L merc attach -t "review-$owner"`. When the worker is idle and finished, run `merc --owner "$owner" close "review-$owner"`. On Windows, start with `merc help`. See the [manual](docs/manual).
 
 ## Use with AI Agents
 
