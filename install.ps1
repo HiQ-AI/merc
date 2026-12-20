@@ -1,7 +1,7 @@
 & {
     $ErrorActionPreference = 'Stop'
     if (!$IsWindows -or $PSVersionTable.PSVersion -lt [version]'7.2') { throw 'Use PowerShell 7.2+ on Windows 11.' }
-    $base = $env:MERC_RELEASE_BASE_URL ? $env:MERC_RELEASE_BASE_URL : 'https://github.com/HiQ-AI/merc/releases/latest/download'
+    $base = $env:MERC_RELEASE_BASE_URL ? $env:MERC_RELEASE_BASE_URL : 'https://download.hiq.earth/cli/merc/latest'
     $bin = "$HOME/.local/bin"
     $tmp = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
     try {

@@ -2,7 +2,7 @@
 set -eu
 
 main() {
-    base=${MERC_RELEASE_BASE_URL:-https://github.com/HiQ-AI/merc/releases/latest/download}
+    base=${MERC_RELEASE_BASE_URL:-https://download.hiq.earth/cli/merc/latest}
     bin=$HOME/.local/bin
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
