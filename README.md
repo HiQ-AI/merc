@@ -17,14 +17,16 @@ Run several local Claude Code sessions side by side and exchange messages withou
 macOS / Linux:
 
 ```sh
-curl -fsSL https://github.com/HiQ-AI/merc/releases/latest/download/install.sh | sh
+curl -fsSL https://download.hiq.earth/cli/merc/latest/install.sh | sh
 ```
 
 Windows 11 (PowerShell 7.2+):
 
 ```powershell
-irm https://github.com/HiQ-AI/merc/releases/latest/download/install.ps1 | iex
+irm https://download.hiq.earth/cli/merc/latest/install.ps1 | iex
 ```
+
+Fallback: [GitHub Releases](https://github.com/HiQ-AI/merc/releases/latest). Set `MERC_RELEASE_BASE_URL` to `https://github.com/HiQ-AI/merc/releases/latest/download` to download packages from GitHub.
 
 Add `~/.local/bin` to `PATH` and run `merc version`. The installer puts the skill in `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc/` and preserves any nonempty `SKILL.md`. Use `merc skill install [directory]` to choose another destination.
 

@@ -5,9 +5,12 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
+    if: github.ref_protected && github.repository == 'HiQ-AI/merc'
+    environment: release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,3 +27,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes merc-*.tar.gz merc-*.zip checksums.txt install.sh install.ps1
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_RELEASE_ROLE }}
+          aws-region: us-east-1
+      - name: Publish to download.hiq.earth
+        env:
+          RELEASE_BUCKET: ${{ vars.RELEASE_BUCKET }}
+          DISTRIBUTION_ID: ${{ vars.DISTRIBUTION_ID }}
+        run: |
+          if ! command -v aws >/dev/null 2>&1; then
+            command -v unzip >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq unzip; }
+            curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o "$RUNNER_TEMP/awscli.zip"
+            unzip -q "$RUNNER_TEMP/awscli.zip" -d "$RUNNER_TEMP"
+            sudo "$RUNNER_TEMP/aws/install"
+          fi
+          mkdir upload
+          cp "merc-$GITHUB_REF_NAME.tar.gz" "merc-$GITHUB_REF_NAME.zip" checksums.txt install.sh install.ps1 upload/
+          echo "$GITHUB_REF_NAME" > upload/version.txt
+          aws s3 cp upload "s3://${RELEASE_BUCKET}/cli/merc/$GITHUB_REF_NAME/" --recursive --only-show-errors --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp upload "s3://${RELEASE_BUCKET}/cli/merc/latest/" --recursive --only-show-errors --cache-control "public, max-age=60"
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/cli/merc/latest/*" >/dev/null

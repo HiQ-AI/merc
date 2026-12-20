@@ -17,14 +17,16 @@
 macOS / Linux:
 
 ```sh
-curl -fsSL https://github.com/HiQ-AI/merc/releases/latest/download/install.sh | sh
+curl -fsSL https://download.hiq.earth/cli/merc/latest/install.sh | sh
 ```
 
 Windows 11 (PowerShell 7.2+):
 
 ```powershell
-irm https://github.com/HiQ-AI/merc/releases/latest/download/install.ps1 | iex
+irm https://download.hiq.earth/cli/merc/latest/install.ps1 | iex
 ```
+
+备用下载：[GitHub Releases](https://github.com/HiQ-AI/merc/releases/latest)。将 `MERC_RELEASE_BASE_URL` 设为 `https://github.com/HiQ-AI/merc/releases/latest/download` 可从 GitHub 下载安装包。
 
 将 `~/.local/bin` 加入 `PATH`，运行 `merc version`。安装器会将技能写入 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc/`，保留已有非空 `SKILL.md`。用 `merc skill install [目录]` 安装到指定目录。
 
