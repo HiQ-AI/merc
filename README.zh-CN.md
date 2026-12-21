@@ -1,6 +1,6 @@
 # Merc
 
-从另一个 Agent 或终端统一调度多个跨仓库、跨 worktree 的本地长驻 Claude Code 会话，并通过共享消息板收发进度与中途拍板。
+从另一个 Agent 或终端统一调度多个跨仓库、跨 worktree 的本地 Claude Code 与 Codex CLI 会话，并通过共享消息板收发进度与中途拍板。
 
 [English](README.md)
 
@@ -9,7 +9,7 @@
 ## 适用场景
 
 - **跨仓库 / 多 worktree 并行开发。** 每个目标目录起一个具名会话，各自只加载本仓库的 `CLAUDE.md`、项目记忆和 hooks，不污染主控上下文。
-- **外部或跨框架主控调度。** 当主控没有 Claude Code 原生 `SendMessage` 时（例如 Codex、Cursor、Antigravity 或终端脚本），用 `merc send` / `wait` 派活收口；工作会话中途需要提问拍板时直接 `merc msg ask` 阻塞等答复（不必结束当前轮次），用 `merc msg post` 报进度，主控通过一条 `merc msg watch` 同时收中途消息和会话结束事件。
+- **外部或跨框架主控调度。** 当主控没有原生 `SendMessage` 时（例如 Codex、Cursor、Antigravity 或终端脚本），用 `merc send` / `wait` 派活收口，支持 Claude Code（默认）与 Codex CLI（`--engine codex`）双引擎；工作会话中途需要提问拍板时直接 `merc msg ask` 阻塞等答复（不必结束当前轮次），用 `merc msg post` 报进度，主控通过一条 `merc msg watch` 同时收中途消息和会话结束事件。
 - **长任务不断线、可断点续跑。** 会话托管在 `tmux`（或 Windows Terminal）中，遇临时断连或 HTTP 5xx 自动重试，重启后用 `merc resume` 续接原对话。
 - **同一台机器多个主控隔离。** 所有命令带 `--owner <controller-id>`，各主控只列出、通知和清理自己创建的会话。
 
@@ -17,7 +17,7 @@
 
 ## 主要功能
 
-- 在可信项目中启动具名会话，重启后可继续原来的对话。
+- 在可信项目中启动具名 Claude Code 或 Codex CLI 会话（`--engine claude|codex`），重启后可继续原来的对话。
 - 按主控分组，各主控只列出和管理自己的会话。
 - 在本地共享消息板上同步进度、提问和等待回复。
 
@@ -60,7 +60,18 @@ merc --owner "$owner" list
 merc --owner "$owner" close worker-a
 ```
 
-需要随时切进终端查看时，执行 `tmux -L merc attach -t worker-a`。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
+需要随时切进终端查看时，执行 `tmux -L merc attach -t worker-a`。
+
+也可以在同一个 owner 命名空间和消息板上启动 Codex CLI 会话（`workspace-write` 模式下需附加 `--add-dir "$HOME/.local/state/merc"` 以允许写入 `messages.jsonl`；Windows 下使用 `--add-dir "$env:LOCALAPPDATA\merc"`）：
+
+```sh
+merc --owner "$owner" --controller lead open --engine codex codex-a /path/to/repo -- \
+  --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+merc --owner "$owner" send codex-a "Summarize README.md and ask before editing"
+merc --owner "$owner" msg watch --for lead --after 0 --worker codex-a:0
+```
+
+Codex 会话以分离轮次方式运行 `codex exec --json` / `codex exec resume --json`，执行期间 `merc list` 的 `STATE` 为 `running`（`compact` 仅支持 Claude）。保留参数：`--json`、`-o`/`--output-last-message`、`-C`/`--cd`、`--ephemeral`。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
 
 ## 与 AI Agent 配合使用
 
@@ -83,6 +94,6 @@ merc --owner "$owner" close worker-a
 
 ## 安全与许可
 
-会话记录和消息保存在本机，macOS 默认位置为 `~/.local/state/merc`，Windows 为 `%LOCALAPPDATA%\merc`。owner ID 用于分组，不是凭据。Merc 不复制 Claude 凭据，也不修改全局设置。采用 [Apache-2.0](LICENSE) 许可。
+会话记录和消息保存在本机，macOS 默认位置为 `~/.local/state/merc`，Windows 为 `%LOCALAPPDATA%\merc`。owner ID 用于分组，不是凭据。Merc 不复制 Claude 或 Codex 凭据，也不修改全局设置。采用 [Apache-2.0](LICENSE) 许可。
 
 Merc 原名 `cc-pool`。

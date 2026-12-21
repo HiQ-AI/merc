@@ -13,6 +13,7 @@ jobs:
       - run: bash tests/arguments.bash
       - run: python3 tests/ownership.py
       - run: python3 tests/msg.py
+      - run: python3 tests/codex.py
       - run: bash tests/install.bash
       - shell: pwsh
         run: |

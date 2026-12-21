@@ -1,7 +1,7 @@
 ---
 name: merc
-description: Manage local Claude Code CLI workers with merc. Use whenever the user mentions merc, asks to open/resume/compact/clear/close local terminal agents, or needs additional CLI sessions for delegation. Enforce controller ownership, explicit authorized unattended permissions, readiness checks, and safe cleanup. Not for Claude Desktop session management, API agents, remote hosts, or changing global Claude settings.
-compatibility: macOS / Linux with tmux, jq and Bash, or Windows 11 with PowerShell 7.2+; installed merc and Claude Code 2.1.332+; supports both native ListAgents/SendMessage and external-controller merc send/wait/msg workflows.
+description: Manage local Claude Code CLI and Codex CLI workers with merc. Use whenever the user mentions merc, asks to open/resume/compact/clear/close local terminal agents, or needs additional CLI sessions for delegation. Enforce controller ownership, explicit authorized unattended permissions, readiness checks, and safe cleanup. Not for Desktop session management, API agents, remote hosts, or changing global Claude/Codex settings.
+compatibility: macOS / Linux with tmux, jq and Bash, or Windows 11 with PowerShell 7.2+; installed merc, Claude Code 2.1.332+ (default engine) and/or Codex CLI (--engine codex); supports both native ListAgents/SendMessage (Claude) and external-controller merc send/wait/msg workflows.
 ---
 
 # merc
@@ -25,7 +25,22 @@ The CLI separates state by owner to prevent accidental cross-controller manageme
 
 ## Launch policy
 
-Use an already trusted project directory and the user's installed Claude configuration. Do not read/copy credentials, change global settings, auto-approve workspace trust or weaken PowerShell execution policy.
+Use an already trusted project directory and the user's installed Claude or Codex configuration. Do not read/copy credentials, change global settings (`~/.claude/settings.json` or `~/.codex/config.toml`), auto-approve workspace trust or weaken PowerShell execution policy.
+
+### Selecting the engine (`--engine claude|codex`)
+
+- **Claude (default, `--engine claude`):** tmux-hosted interactive Claude Code CLI session (Windows: dedicated hidden console) with session-only `Stop` and `StopFailure` retry hooks.
+- **Codex (`--engine codex`):** detached turn runner invoking `codex exec --json` (first turn) and `codex exec resume --json` (subsequent turns), writing compatible `turn-<name>.json` events so `send`, `read`, `wait`, `resume`, `list`, `clear`, `close` and `merc msg` share the same owner-scoped contract. `list` appends an `ENGINE` column and reports `running` while a Codex turn is in flight. `compact` is Claude-only. On `resume`, the recorded engine is reused if `--engine` is omitted.
+- **Codex sandbox & `merc msg`:** under `--sandbox workspace-write`, pass `--add-dir "$HOME/.local/state/merc"` (macOS/Linux) or `--add-dir "$env:LOCALAPPDATA\merc"` (Windows) so the worker can append to `messages.jsonl`. `merc` preserves `--add-dir` on turn 1 and automatically translates `--sandbox` / `--add-dir` into `-c sandbox_mode=...` and `-c sandbox_workspace_write.writable_roots=[...]` on `codex exec resume` (stripping unsupported `--color` and `--approve-for-me`). For explicitly authorized unattended runs, `--dangerously-bypass-approvals-and-sandbox` may be passed after `--`.
+- **Reserved Codex flags:** `--json`, `-o`/`--output-last-message`, `-C`/`--cd`, `--ephemeral`.
+
+macOS Codex example:
+
+```bash
+merc --owner <controller-id> --controller lead open --engine codex <unique-worker-name> <trusted-project-dir> -- --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+```
+
+### Claude unattended launch defaults
 
 For **explicitly authorized unattended work**, including this user's requested bypass-enabled merc workers, pass `--permission-mode bypassPermissions` after `--` on both `open` and `resume`. Do not rely on inherited/default permissions. This reduces permission prompts; it does not authorize extra tasks, destructive actions, notifications or external publishing. Never use a child worker to do something denied by the current host or a user's permission decision. If authorization for bypass is absent or the host blocks it, use the authorized mode with human supervision, or report the unattended launch blocked; do not silently downgrade and claim success.
 

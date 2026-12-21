@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 # Manage only dedicated Windows consoles created by this entry point.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -578,8 +578,11 @@ function Usage {
     @'
 Usage: merc.ps1 version
        merc.ps1 skill install [directory]
-       merc.ps1 [global options] open <name> [dir] [-- <claude args...>]
-       merc.ps1 [global options] resume <name> [claude-session-uuid] [dir] [-- <claude args...>]
+       merc.ps1 [global options] open [--engine <claude|codex>] <name> [dir] [-- <engine args...>]
+       merc.ps1 [global options] resume [--engine <claude|codex>] <name> [session-uuid] [dir] [-- <engine args...>]
+       merc.ps1 [global options] send <name> (<text> | --file <path> | -)
+       merc.ps1 [global options] read <name> [--pane] [--json]
+       merc.ps1 [global options] wait <name> [--after <seq>] [--timeout <sec>] [--json]
        merc.ps1 [global options] clear <name>
        merc.ps1 [global options] compact <name> [instructions]
        merc.ps1 [global options] close <name>
@@ -595,6 +598,7 @@ Usage: merc.ps1 version
 Global options (before the command):
   --owner <controller-id>          Scope every command to this controller's private state namespace.
   --controller <session-name>     Route questions to the controller on open/resume.
+  --engine <claude|codex>         Select engine (default: claude). Reused on resume if omitted.
   --state-dir <path>              Use an explicit private state directory.
   --check                         Validate without creating state or opening a window.
   --terminal-path <absolute .exe> Use a PowerShell host or an explicit wrapper.
@@ -608,6 +612,7 @@ Check ListAgents first: clear/compact/close are ONLY for idle sessions.
 Input acknowledgement is not Claude readiness, idleness or successful compaction.
 compact may incur model costs; clear discards active context, not history files.
 open/resume defaults: local Claude model, --effort medium --autocompact 472k. Override after -- (e.g. -- --model opus).
+Codex workers using merc msg under --sandbox workspace-write need --add-dir "$env:LOCALAPPDATA\merc" (or --dangerously-bypass-approvals-and-sandbox when explicitly authorized).
 Names: 1-64 ASCII letters/digits/dots/underscores/hyphens, starting alphanumeric.
 Windows names are case-insensitive. The default working directory is the caller's.
 Agents must pass their own stable --owner ID for every command, including list and resume.
@@ -679,14 +684,21 @@ function Read-Record([string] $Path, [switch] $SkipMissing) {
     }
     $record = $text | ConvertFrom-Json -AsHashtable
     if ($record -isnot [Collections.IDictionary]) { Fail 'invalid state record' }
-    $required = @('version', 'name', 'directory', 'processId', 'processStartTicks', 'pipeName', 'token')
+    $required = @('version', 'name', 'directory')
     foreach ($key in $required) { if (-not $record.ContainsKey($key)) { Fail 'invalid state record' } }
     if ($record.name -isnot [string] -or $record.directory -isnot [string] -or
         (Has-Controls $record.directory) -or -not [IO.Path]::IsPathFullyQualified($record.directory)) { Fail 'invalid state record' }
-    if ($record.version -ne 1 -or ($record.processId -isnot [long] -and $record.processId -isnot [int]) -or
-        $record.processId -le 0 -or [string]$record.processStartTicks -cnotmatch '\A[0-9]+\z' -or
-        $record.pipeName -cnotmatch '\Amerc-[0-9a-f]{32}\z' -or
-        $record.token -cnotmatch '\A[0-9a-f]{64}\z') { Fail 'invalid state record' }
+    if ($record.version -ne 1) { Fail 'invalid state record' }
+    $recordEngine = if ($record.ContainsKey('engine') -and $record.engine) { [string]$record.engine } else { 'claude' }
+    if ($recordEngine -ceq 'codex') {
+        if ($record.ContainsKey('codexThreadId') -and $record.codexThreadId -cne '-' -and -not (Test-Uuid ([string]$record.codexThreadId))) { Fail 'invalid recorded Codex thread UUID' }
+    } else {
+        foreach ($key in @('processId', 'processStartTicks', 'pipeName', 'token')) { if (-not $record.ContainsKey($key)) { Fail 'invalid state record' } }
+        if (($record.processId -isnot [long] -and $record.processId -isnot [int]) -or
+            $record.processId -le 0 -or [string]$record.processStartTicks -cnotmatch '\A[0-9]+\z' -or
+            $record.pipeName -cnotmatch '\Amerc-[0-9a-f]{32}\z' -or
+            $record.token -cnotmatch '\A[0-9a-f]{64}\z') { Fail 'invalid state record' }
+    }
     Assert-Name $record.name
     if ($record.ContainsKey('claudeSessionId') -and ($record.claudeSessionId -isnot [string] -or -not (Test-Uuid $record.claudeSessionId))) { Fail 'invalid recorded Claude session UUID' }
     if ([IO.Path]::GetFileName($Path) -cne "session-$($record.name.ToLowerInvariant()).json") {
@@ -899,6 +911,154 @@ function Invoke-Message {
     }
 }
 
+function Write-AtomicJson([string] $Path, $Value) {
+    $tmp = "$Path.$PID.$([Guid]::NewGuid().ToString('N'))"
+    [IO.File]::WriteAllText($tmp, ($Value | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($tmp, $Path, $true)
+}
+
+function Test-CodexPidAlive([string] $State, [string] $Name) {
+    $pidPath = Join-Path $State "codex-pid-$Name"
+    if (-not [IO.File]::Exists($pidPath)) { return $false }
+    $raw = [IO.File]::ReadAllText($pidPath).Trim()
+    if ($raw -notmatch '^[0-9]+$') { return $false }
+    try {
+        $proc = [Diagnostics.Process]::GetProcessById([int]$raw)
+        try { return -not $proc.HasExited } finally { $proc.Dispose() }
+    } catch [ArgumentException] { return $false }
+}
+
+function Invoke-CodexRun([string] $State, [string] $Name, [string] $PromptPath) {
+    $recordPath = Join-Path $State "session-$($Name.ToLowerInvariant()).json"
+    $argsPath = Join-Path $State "codex-args-$Name.json"
+    $pidPath = Join-Path $State "codex-pid-$Name"
+    $logPath = Join-Path $State "codex-log-$Name.jsonl"
+    $errPath = Join-Path $State "codex-err-$Name.log"
+    $outPath = Join-Path $State "codex-out-$Name.txt"
+    $turnPath = Join-Path $State "turn-$Name.json"
+    $rc = 0
+    $msg = ''
+    $threadId = ''
+    try {
+        $record = Read-Record $recordPath
+        $directory = [string]$record.directory
+        $uuid = if ($record.ContainsKey('codexThreadId')) { [string]$record.codexThreadId } else { '-' }
+        $savedArgs = @()
+        if ([IO.File]::Exists($argsPath)) {
+            $parsed = [IO.File]::ReadAllText($argsPath) | ConvertFrom-Json
+            if ($null -ne $parsed) { $savedArgs = @($parsed | ForEach-Object { [string]$_ }) }
+        }
+        $codexCmd = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $codexCmd) {
+            [IO.File]::WriteAllText($errPath, "codex is not on PATH`n", [Text.UTF8Encoding]::new($false))
+            $rc = 127
+        } else {
+            $cliArgs = [Collections.Generic.List[string]]::new()
+            $cliArgs.Add('exec')
+            if ($uuid -and $uuid -cne '-') {
+                $cliArgs.Add('resume'); $cliArgs.Add('--json'); $cliArgs.Add('-o'); $cliArgs.Add($outPath)
+                $pendingSandbox = $false
+                $pendingAddDir = $false
+                $pendingColor = $false
+                $addDirs = [Collections.Generic.List[string]]::new()
+                foreach ($a in $savedArgs) {
+                    if ($pendingSandbox) {
+                        $pendingSandbox = $false
+                        $cliArgs.Add('-c'); $cliArgs.Add("sandbox_mode=`"$a`"")
+                        continue
+                    }
+                    if ($pendingAddDir) {
+                        $pendingAddDir = $false
+                        $addDirs.Add($a)
+                        continue
+                    }
+                    if ($pendingColor) {
+                        $pendingColor = $false
+                        continue
+                    }
+                    if ($a -cin @('-s', '--sandbox')) { $pendingSandbox = $true }
+                    elseif ($a.StartsWith('--sandbox=')) { $cliArgs.Add('-c'); $cliArgs.Add("sandbox_mode=`"$($a.Substring(10))`"") }
+                    elseif ($a -ceq '--add-dir') { $pendingAddDir = $true }
+                    elseif ($a.StartsWith('--add-dir=')) { $addDirs.Add($a.Substring(10)) }
+                    elseif ($a -ceq '--color') { $pendingColor = $true }
+                    elseif ($a.StartsWith('--color=')) { }
+                    elseif ($a -cne '--approve-for-me') { $cliArgs.Add($a) }
+                }
+                if ($addDirs.Count -gt 0) {
+                    $rootsJson = if ($addDirs.Count -eq 1) { "[$($addDirs[0] | ConvertTo-Json -Compress)]" } else { @($addDirs) | ConvertTo-Json -Compress }
+                    $cliArgs.Add('-c'); $cliArgs.Add("sandbox_workspace_write.writable_roots=$rootsJson")
+                }
+                $cliArgs.Add($uuid); $cliArgs.Add('-')
+            } else {
+                $cliArgs.Add('--json'); $cliArgs.Add('-o'); $cliArgs.Add($outPath)
+                foreach ($a in $savedArgs) { $cliArgs.Add($a) }
+                $cliArgs.Add('-')
+            }
+            $start = [Diagnostics.ProcessStartInfo]::new($codexCmd.Source)
+            $start.WorkingDirectory = $directory
+            $start.UseShellExecute = $false
+            $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+            $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+            foreach ($a in $cliArgs) { $start.ArgumentList.Add($a) }
+            $proc = [Diagnostics.Process]::Start($start)
+            $promptText = [IO.File]::ReadAllText($PromptPath, [Text.UTF8Encoding]::new($false))
+            $proc.StandardInput.Write($promptText)
+            $proc.StandardInput.Close()
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            $rc = $proc.ExitCode
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
+            [IO.File]::WriteAllText($logPath, $stdout, [Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText($errPath, $stderr, [Text.UTF8Encoding]::new($false))
+            $proc.Dispose()
+            foreach ($line in ($stdout -split "`r?`n")) {
+                if (-not $line) { continue }
+                try {
+                    $ev = $line | ConvertFrom-Json -AsHashtable
+                    if (-not $threadId -and $ev['type'] -ceq 'thread.started' -and $ev['thread_id']) {
+                        $threadId = [string]$ev['thread_id']
+                    }
+                    if ($ev['type'] -ceq 'item.completed' -and $ev['item'] -and $ev['item']['type'] -ceq 'agent_message') {
+                        $msg = [string]$ev['item']['text']
+                    } elseif (-not $msg -and $ev['type'] -ceq 'turn.failed' -and $ev['error']) {
+                        $msg = [string]$ev['error']['message']
+                    } elseif (-not $msg -and $ev['type'] -ceq 'error' -and $ev['message']) {
+                        $msg = [string]$ev['message']
+                    }
+                } catch { }
+            }
+            if ([IO.File]::Exists($outPath) -and (Get-Item -LiteralPath $outPath).Length -gt 0) {
+                $msg = [IO.File]::ReadAllText($outPath, [Text.UTF8Encoding]::new($false))
+            }
+            if (-not $msg -and $stderr) { $msg = (($stderr -split "`r?`n") | Select-Object -Last 40) -join "`n" }
+            if (-not $msg -and $rc -ne 0) { $msg = "codex exited with status $rc" }
+            if ($threadId -and (-not $uuid -or $uuid -ceq '-')) {
+                $record.codexThreadId = $threadId
+                Write-AtomicJson $recordPath $record
+                $uuid = $threadId
+            }
+        }
+        $seq = if ([IO.File]::Exists($turnPath)) { ([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).seq + 1 } else { 1 }
+        $turn = @{
+            name = $Name; session_id = if ($uuid -ceq '-') { '' } else { $uuid }; seq = $seq
+            timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); transcript_path = $logPath
+            last_assistant_message = [string]$msg; engine = 'codex'; exit_code = $rc
+        }
+        Write-AtomicJson $turnPath $turn
+    } finally {
+        if ([IO.File]::Exists($PromptPath)) { [IO.File]::Delete($PromptPath) }
+        if ([IO.File]::Exists($outPath)) { [IO.File]::Delete($outPath) }
+        if ([IO.File]::Exists($pidPath) -and [IO.File]::ReadAllText($pidPath).Trim() -ceq [string]$PID) {
+            [IO.File]::Delete($pidPath)
+        }
+    }
+}
+
 if ($args.Count -eq 3 -and $args[0] -ceq '--internal-stop') {
     Assert-Name $args[2]
     $path = Join-Path $args[1] "turn-$($args[2]).json"
@@ -909,6 +1069,12 @@ if ($args.Count -eq 3 -and $args[0] -ceq '--internal-stop') {
         last_assistant_message = [string]$event['last_assistant_message'] }
     [IO.File]::WriteAllText("$path.$PID", ($turn | ConvertTo-Json -Compress))
     [IO.File]::Move("$path.$PID", $path, $true)
+    exit 0
+}
+
+if ($args.Count -eq 4 -and $args[0] -ceq '--internal-codex-run') {
+    Assert-Name $args[2]
+    Invoke-CodexRun ([string]$args[1]) ([string]$args[2]) ([string]$args[3])
     exit 0
 }
 
@@ -933,16 +1099,20 @@ try {
     $check = $false
     $controller = $null
     $owner = $null
+    $engineOption = $null
     $stateOption = $null
     $terminalPathOption = $null
     $terminalArguments = [Collections.Generic.List[string]]::new()
-    while ($tokens.Count -gt 0 -and $tokens[0] -cin @('--owner', '--controller', '--state-dir', '--check', '--terminal-path', '--terminal-arg')) {
+    while ($tokens.Count -gt 0 -and $tokens[0] -cin @('--owner', '--controller', '--engine', '--state-dir', '--check', '--terminal-path', '--terminal-arg')) {
         $option = $tokens[0]; $tokens.RemoveAt(0)
         if ($option -ceq '--check') {
             if ($check) { Fail 'duplicate --check' }
             $check = $true
         } elseif ($tokens.Count -eq 0) { Fail "$option needs one value" }
-        elseif ($option -ceq '--owner') {
+        elseif ($option -ceq '--engine') {
+            if ($null -ne $engineOption -or $tokens[0] -cnotin @('claude', 'codex')) { Fail '--engine needs claude or codex' }
+            $engineOption = $tokens[0]; $tokens.RemoveAt(0)
+        } elseif ($option -ceq '--owner') {
             if ($null -ne $owner -or [string]::IsNullOrEmpty($tokens[0]) -or
                 $tokens[0] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') { Fail '--owner needs a valid controller ID' }
             $owner = $tokens[0]; $tokens.RemoveAt(0)
@@ -980,7 +1150,16 @@ try {
             }
             exit 0
         }
-        { $_ -cin @('open', 'resume') } { if ($tokens.Count -lt 1) { Fail "$action needs a name" } }
+        { $_ -cin @('open', 'resume') } {
+            if ($tokens.Count -ge 2 -and $tokens[0] -ceq '--engine') {
+                if ($null -ne $engineOption -or $tokens[1] -cnotin @('claude', 'codex')) { Fail '--engine needs claude or codex' }
+                $engineOption = $tokens[1]; $tokens.RemoveAt(0); $tokens.RemoveAt(0)
+            }
+            if ($tokens.Count -lt 1) { Fail "$action needs a name" }
+        }
+        'send' { if ($tokens.Count -lt 2) { Fail 'send needs name and message (or --file <path> or -)' } }
+        'read' { if ($tokens.Count -lt 1) { Fail 'read needs a name' } }
+        'wait' { if ($tokens.Count -lt 1) { Fail 'wait needs a name' } }
         { $_ -cin @('clear', 'close', 'view') } { if ($tokens.Count -ne 1) { Fail "$action needs exactly one name" } }
         'compact' { if ($tokens.Count -lt 1 -or $tokens.Count -gt 2) { Fail 'compact needs name and optional one-line instructions' } }
         'msg' { if ($check) { Fail '--check is not supported for msg' } }
@@ -999,6 +1178,7 @@ try {
         Fail 'terminal options are only valid with open/resume'
     }
     if ($action -cnotin 'list','msg') { $name = $tokens[0]; $tokens.RemoveAt(0); Assert-Name $name }
+    $engine = $engineOption
     if ($isLaunch) {
         if ($action -ceq 'resume' -and $tokens.Count -gt 0 -and (Test-Uuid $tokens[0])) {
             $sessionUuid = $tokens[0].ToLowerInvariant(); $tokens.RemoveAt(0)
@@ -1008,26 +1188,36 @@ try {
             $directory = $tokens[0]; $tokens.RemoveAt(0); $directoryExplicit = $true
         }
         if ($tokens.Count -gt 0) {
-            if ($tokens[0] -cne '--') { Fail 'extra Claude arguments must follow --' }
+            if ($tokens[0] -cne '--') { Fail 'extra arguments must follow --' }
             $tokens.RemoveAt(0)
         }
         $claudeArguments = @($tokens.ToArray())
-        if (-not ($claudeArguments -cmatch '^--effort(=|$)')) {
-            $claudeArguments += @('--effort', 'medium')
-        }
-        if (-not ($claudeArguments -cmatch '^--autocompact(=|$)')) {
-            $claudeArguments += @('--autocompact', '472k')
-        }
-        foreach ($argument in $claudeArguments) {
-            if ($argument.IndexOf([char]0) -ge 0) { Fail 'Claude arguments must not contain NUL (not representable in a Windows command line)' }
-            if ($argument -cmatch '\A--settings(?:=|\z)') { Fail 'reserved Claude settings argument; merc installs a session-only StopFailure hook' }
-            if ($argument -cmatch '\A--(?:name|print|bg|background)(?:=|\z)' -or
-                ($argument -cmatch '\A-[^-].*[np]' -or $argument -cmatch '\A-[np]')) {
-                Fail 'reserved Claude mode/name argument; print/background and name overrides are not allowed'
+        $effectiveEngine = if ($engineOption) { $engineOption } else { 'claude' }
+        if ($effectiveEngine -ceq 'codex') {
+            foreach ($argument in $claudeArguments) {
+                if ($argument.IndexOf([char]0) -ge 0) { Fail 'Codex arguments must not contain NUL' }
+                if ($argument -cmatch '\A--(?:json|ephemeral|output-last-message|cd)(?:=|\z)' -or $argument -cmatch '\A-[^-]*[oC]') {
+                    Fail 'reserved Codex argument; merc manages --json, -o, -C and session persistence'
+                }
             }
-            if ($argument -cmatch '\A--(?:resume|continue|session-id|fork-session)(?:=|\z)' -or
-                ($argument -cmatch '\A-[^-].*[rc]' -or $argument -cmatch '\A-[rc]')) {
-                Fail 'reserved Claude session argument; merc assigns the session ID (use merc resume)'
+        } else {
+            if (-not ($claudeArguments -cmatch '^--effort(=|$)')) {
+                $claudeArguments += @('--effort', 'medium')
+            }
+            if (-not ($claudeArguments -cmatch '^--autocompact(=|$)')) {
+                $claudeArguments += @('--autocompact', '472k')
+            }
+            foreach ($argument in $claudeArguments) {
+                if ($argument.IndexOf([char]0) -ge 0) { Fail 'Claude arguments must not contain NUL (not representable in a Windows command line)' }
+                if ($argument -cmatch '\A--settings(?:=|\z)') { Fail 'reserved Claude settings argument; merc installs a session-only StopFailure hook' }
+                if ($argument -cmatch '\A--(?:name|print|bg|background)(?:=|\z)' -or
+                    ($argument -cmatch '\A-[^-].*[np]' -or $argument -cmatch '\A-[np]')) {
+                    Fail 'reserved Claude mode/name argument; print/background and name overrides are not allowed'
+                }
+                if ($argument -cmatch '\A--(?:resume|continue|session-id|fork-session)(?:=|\z)' -or
+                    ($argument -cmatch '\A-[^-].*[rc]' -or $argument -cmatch '\A-[rc]')) {
+                    Fail 'reserved Claude session argument; merc assigns the session ID (use merc resume)'
+                }
             }
         }
     }
@@ -1087,11 +1277,18 @@ try {
     }
     $recordPath = if ($null -ne $name) { Join-Path $state "session-$($name.ToLowerInvariant()).json" } else { $null }
     if ($action -ceq 'list') {
-        Write-Output "NAME`tSTATE`tPROCESS_ID`tCLAUDE_SESSION`tDIRECTORY"
+        Write-Output "NAME`tSTATE`tPROCESS_ID`tCLAUDE_SESSION`tDIRECTORY`tENGINE"
         if (-not [IO.Directory]::Exists($state)) { exit 0 }
         foreach ($file in Get-ChildItem -LiteralPath $state -Filter 'session-*.json' -File -Force) {
             $record = Read-Record $file.FullName -SkipMissing
             if ($null -eq $record) { continue }
+            $recEngine = if ($record.ContainsKey('engine') -and $record.engine) { [string]$record.engine } else { 'claude' }
+            if ($recEngine -ceq 'codex') {
+                $status = if (Test-CodexPidAlive $state $record.name) { 'running' } else { 'open' }
+                $tid = if ($record.ContainsKey('codexThreadId') -and $record.codexThreadId) { $record.codexThreadId } else { '-' }
+                Write-Output "$($record.name)`t$status`tcodex`t$tid`t$($record.directory)`tcodex"
+                continue
+            }
             $status = 'unverified'
             switch (Get-IdentityState $record) {
                 'closed' { $status = 'closed' }
@@ -1103,7 +1300,7 @@ try {
                 }
             }
             $uuid = if ($record.ContainsKey('claudeSessionId')) { $record.claudeSessionId } else { '-' }
-            Write-Output "$($record.name)`t$status`t$($record.processId)`t$uuid`t$($record.directory)"
+            Write-Output "$($record.name)`t$status`t$($record.processId)`t$uuid`t$($record.directory)`tclaude"
         }
         exit 0
     }
@@ -1244,7 +1441,147 @@ try {
         Write-Output "$verb $name`t$($record.processId)`t$sessionUuid`t$directory"
         exit 0
     }
-    $record = Read-Record $recordPath
+        if ($isLaunch -and $engineOption -ceq 'codex') {
+            if (Has-Controls $directory) { Fail 'directory must not contain control characters' }
+            if ([string]::IsNullOrEmpty($directory) -or -not (Test-Path -LiteralPath $directory -PathType Container)) { Fail "directory does not exist: $directory" }
+            $directory = Get-CanonicalDirectory (Resolve-Path -LiteralPath $directory).ProviderPath
+            $codexCmd = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $codexCmd) { Fail 'codex is not on PATH as an executable application' }
+            if ($check) { Write-Output "Checked $action $name`t$directory`tcodex (no state created)"; exit 0 }
+            foreach ($stateDirectory in $stateDirectories) {
+                if (-not [IO.Directory]::Exists($stateDirectory)) { New-PrivateDirectory $stateDirectory }
+            }
+            if ($action -ceq 'resume' -and [string]::IsNullOrEmpty($sessionUuid)) {
+                $existing = Read-Record $recordPath
+                if ($existing.ContainsKey('codexThreadId')) { $sessionUuid = [string]$existing.codexThreadId }
+            }
+            if ($action -ceq 'resume' -and ([string]::IsNullOrEmpty($sessionUuid) -or $sessionUuid -ceq '-')) {
+                Fail "no Codex thread recorded for '$name'; pass the thread UUID to adopt one"
+            }
+            $tid = if ($action -ceq 'resume') { $sessionUuid.ToLowerInvariant() } else { '-' }
+            $argsPath = Join-Path $state "codex-args-$name.json"
+            Write-AtomicJson $argsPath $claudeArguments
+            if ($controller) {
+                $pool = "& '" + $selfPath.Replace("'", "''") + "' --state-dir '" + $stateDirectories[0].Replace("'", "''") + "' --owner $owner msg"
+                $target = "--from $name --to '" + $controller.Replace("'", "''") + "'"
+                $prompt = "你是主控会话「$controller」派出的 Codex 工作会话。中途提问或请主控拍板用 $pool ask $target '...'，发进展用 $pool post $target '...'，最终仍把结论写进回复结束本轮。"
+                [IO.File]::WriteAllText((Join-Path $state "controller-$name.md"), $prompt, [Text.UTF8Encoding]::new($false))
+            }
+            $record = @{ version = 1; name = $name; directory = $directory; engine = 'codex'; codexThreadId = $tid }
+            Write-AtomicJson $recordPath $record
+            $verb = if ($action -ceq 'resume') { 'Resumed' } else { 'Opened' }
+            Write-Output "$verb $name`tcodex`t$tid`t$directory`tcodex"
+            exit 0
+        }
+        $record = Read-Record $recordPath
+    $recordEngine = if ($record.ContainsKey('engine') -and $record.engine) { [string]$record.engine } else { 'claude' }
+    if ($action -ceq 'read') {
+        $wantPane = $false; $wantJson = $false
+        foreach ($tok in $tokens) {
+            if ($tok -ceq '--pane') { $wantPane = $true }
+            elseif ($tok -ceq '--json') { $wantJson = $true }
+            else { Fail "unknown read option: $tok" }
+        }
+        if ($wantPane -and $recordEngine -ceq 'codex') {
+            $lp = Join-Path $state "codex-log-$name.jsonl"; $ep = Join-Path $state "codex-err-$name.log"
+            if ([IO.File]::Exists($lp)) { Get-Content -LiteralPath $lp -Tail 100 }
+            if ([IO.File]::Exists($ep)) { Get-Content -LiteralPath $ep -Tail 40 }
+            exit 0
+        }
+        $turnPath = Join-Path $state "turn-$name.json"
+        if (-not [IO.File]::Exists($turnPath)) { Fail "no completed turn recorded for '$name'" }
+        if ($wantJson) { [IO.File]::ReadAllText($turnPath) }
+        else { ([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).last_assistant_message }
+        exit 0
+    }
+    if ($action -ceq 'wait') {
+        $afterSeq = $null; $timeout = $null; $wantJson = $false
+        $i = 0
+        while ($i -lt $tokens.Count) {
+            if ($tokens[$i] -ceq '--json') { $wantJson = $true; $i++ }
+            elseif ($tokens[$i] -ceq '--after' -and $i + 1 -lt $tokens.Count) { $afterSeq = [long]$tokens[$i + 1]; $i += 2 }
+            elseif ($tokens[$i] -ceq '--timeout' -and $i + 1 -lt $tokens.Count) { $timeout = [long]$tokens[$i + 1]; $i += 2 }
+            else { Fail "unknown wait option: $($tokens[$i])" }
+        }
+        $turnPath = Join-Path $state "turn-$name.json"; $sentPath = Join-Path $state "sent-$name.seq"
+        if ($null -eq $afterSeq) {
+            if ([IO.File]::Exists($sentPath)) { $afterSeq = [long][IO.File]::ReadAllText($sentPath).Trim() }
+            elseif ([IO.File]::Exists($turnPath)) { $afterSeq = [long]([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).seq }
+            else { $afterSeq = 0 }
+        }
+        if ($null -ne $lock) { $lock.Dispose(); $lock = $null }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            if ([IO.File]::Exists($turnPath)) {
+                $t = [IO.File]::ReadAllText($turnPath) | ConvertFrom-Json
+                if ([long]$t.seq -gt $afterSeq) {
+                    if ($wantJson) { [IO.File]::ReadAllText($turnPath) } else { $t.last_assistant_message }
+                    exit 0
+                }
+            }
+            if ($recordEngine -ceq 'codex' -and -not (Test-CodexPidAlive $state $name)) {
+                if ([IO.File]::Exists($turnPath) -and [long]([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).seq -gt $afterSeq) {
+                    if ($wantJson) { [IO.File]::ReadAllText($turnPath) } else { ([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).last_assistant_message }
+                    exit 0
+                }
+                Fail "'$name' exited before completing turn"
+            }
+            if ($null -ne $timeout -and $sw.Elapsed.TotalSeconds -ge $timeout) {
+                [Console]::Error.WriteLine("merc: wait timed out after ${timeout}s for $name")
+                exit 124
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($recordEngine -ceq 'codex') {
+        if ($action -ceq 'close') {
+            if (Test-CodexPidAlive $state $name) {
+                $pidRaw = [IO.File]::ReadAllText((Join-Path $state "codex-pid-$name")).Trim()
+                try { $p = [Diagnostics.Process]::GetProcessById([int]$pidRaw); try { $p.Kill($false); $null = $p.WaitForExit(3000) } finally { $p.Dispose() } } catch { }
+            }
+            foreach ($f in @("session-$($name.ToLowerInvariant()).json", "turn-$name.json", "sent-$name.seq", "controller-$name.md", "codex-args-$name.json", "codex-pid-$name", "codex-log-$name.jsonl", "codex-err-$name.log", "codex-out-$name.txt")) {
+                $fp = Join-Path $state $f
+                if ([IO.File]::Exists($fp)) { [IO.File]::Delete($fp) }
+            }
+            Write-Output "close submitted for $name"; exit 0
+        }
+        if ($action -ceq 'compact') { Fail 'compact is only supported for claude engine' }
+        if ($action -ceq 'view') { Fail 'view is only supported for claude engine' }
+        if ($action -ceq 'clear') {
+            if (Test-CodexPidAlive $state $name) { Fail "'$name' is currently running a codex turn; wait or close first" }
+            $record.codexThreadId = '-'
+            Write-AtomicJson $recordPath $record
+            Write-Output "clear submitted for $name"; exit 0
+        }
+        if ($action -ceq 'send') {
+            if (Test-CodexPidAlive $state $name) { Fail "'$name' is currently running a codex turn; wait for it before sending again" }
+            if ($tokens[0] -ceq '--file' -and $tokens.Count -eq 2) { $bodyText = [IO.File]::ReadAllText($tokens[1], [Text.UTF8Encoding]::new($false)) }
+            elseif ($tokens[0] -ceq '-' -and $tokens.Count -eq 1) { $bodyText = [Console]::In.ReadToEnd() }
+            elseif ($tokens.Count -eq 1) { $bodyText = [string]$tokens[0] }
+            else { Fail 'send accepts exactly one message argument (or --file <path> or -)' }
+            if (-not $bodyText) { Fail 'send message is empty' }
+            $ctrlPath = Join-Path $state "controller-$name.md"
+            $tidNow = if ($record.ContainsKey('codexThreadId')) { [string]$record.codexThreadId } else { '-' }
+            if (($tidNow -ceq '-' -or -not $tidNow) -and [IO.File]::Exists($ctrlPath)) {
+                $bodyText = [IO.File]::ReadAllText($ctrlPath, [Text.UTF8Encoding]::new($false)) + "`n`n" + $bodyText
+            }
+            $promptPath = Join-Path $state "codex-prompt-$name.$PID"
+            [IO.File]::WriteAllText($promptPath, $bodyText, [Text.UTF8Encoding]::new($false))
+            $turnPath = Join-Path $state "turn-$name.json"
+            $afterSeq = if ([IO.File]::Exists($turnPath)) { [long]([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).seq } else { 0 }
+            [IO.File]::WriteAllText((Join-Path $state "sent-$name.seq"), "$afterSeq`n", [Text.UTF8Encoding]::new($false))
+            $selfPath = [IO.Path]::GetFullPath($PSCommandPath)
+            $pwsh = Join-Path $PSHOME 'pwsh.exe'
+            $bgStart = [Diagnostics.ProcessStartInfo]::new($pwsh)
+            $bgStart.UseShellExecute = $false; $bgStart.CreateNoWindow = $true
+            foreach ($ba in @('-NoProfile', '-File', $selfPath, '--internal-codex-run', $state, $name, $promptPath)) { $bgStart.ArgumentList.Add($ba) }
+            $bg = [Diagnostics.Process]::Start($bgStart)
+            [IO.File]::WriteAllText((Join-Path $state "codex-pid-$name"), "$($bg.Id)`n", [Text.UTF8Encoding]::new($false))
+            $bg.Dispose()
+            Write-Output "send submitted for $name (after_seq=$afterSeq)"; exit 0
+        }
+    }
+    if ($action -ceq 'send') { Fail 'send is currently supported for codex engine on Windows; use Claude native SendMessage for claude sessions' }
     if (-not (Test-Identity $record)) { Fail "'$name' supervisor is closed or its process identity changed; stale record retained (no terminal touched)" }
     try { $null = Invoke-Control $record $action $check $instructions }
     catch {
