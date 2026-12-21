@@ -1,6 +1,6 @@
 # Merc
 
-Orchestrate long-lived local Claude Code workers across repositories and worktrees from another agent or terminal, with a shared message board.
+Orchestrate long-lived local Claude Code and Codex CLI workers across repositories and worktrees from another agent or terminal, with a shared message board.
 
 [简体中文](README.zh-CN.md)
 
@@ -9,7 +9,7 @@ Orchestrate long-lived local Claude Code workers across repositories and worktre
 ## When to Use
 
 - **Parallel work across repos or worktrees.** Open one named worker per directory so each session loads its own `CLAUDE.md`, project memory, and hooks without mixing context into your main conversation.
-- **External or cross-framework orchestration.** Drive local Claude Code workers from controllers that lack Claude Code's native `SendMessage` (such as Codex, Cursor, Antigravity, or a terminal script). Workers report progress with `merc msg post`, ask for decisions mid-turn with `merc msg ask` without ending their turn, and you receive both messages and worker stops in one `merc msg watch`.
+- **External or cross-framework orchestration.** Drive local Claude Code (default) or Codex CLI (`--engine codex`) workers from controllers that lack native `SendMessage` (such as Codex, Cursor, Antigravity, or a terminal script). Workers report progress with `merc msg post`, ask for decisions mid-turn with `merc msg ask` without ending their turn, and you receive both messages and worker stops in one `merc msg watch`.
 - **Long-running sessions that survive disconnects.** Workers live in `tmux` (or Windows Terminal). Transient disconnects and HTTP 5xx responses trigger session-level retries, and `merc resume` picks up the same conversation after a restart.
 - **Multiple controllers on one machine.** Pass `--owner <controller-id>` so each controller lists, messages, and cleans up only its own workers.
 
@@ -17,7 +17,7 @@ Orchestrate long-lived local Claude Code workers across repositories and worktre
 
 ## Highlights
 
-- Start a named worker in a trusted project and resume its conversation after a restart.
+- Start named Claude Code or Codex CLI workers (`--engine claude|codex`) in trusted projects and resume their conversations across restarts.
 - Group workers by controller so each controller lists and manages its own sessions.
 - Post updates, ask questions and wait for replies on a shared local message board.
 
@@ -60,7 +60,18 @@ merc --owner "$owner" list
 merc --owner "$owner" close worker-a
 ```
 
-Attach visually at any time with `tmux -L merc attach -t worker-a`. On Windows, start with `merc help`. See the [manual](docs/manual).
+Attach visually at any time with `tmux -L merc attach -t worker-a`.
+
+To run a Codex CLI worker on the same owner namespace and message board (add `--add-dir "$HOME/.local/state/merc"` under `workspace-write` so `merc msg` can append to `messages.jsonl`; on Windows use `--add-dir "$env:LOCALAPPDATA\merc"`):
+
+```sh
+merc --owner "$owner" --controller lead open --engine codex codex-a /path/to/repo -- \
+  --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+merc --owner "$owner" send codex-a "Summarize README.md and ask before editing"
+merc --owner "$owner" msg watch --for lead --after 0 --worker codex-a:0
+```
+
+Codex workers run detached turns via `codex exec --json` / `codex exec resume --json` and report `running` in `merc list` while a turn is in flight (`compact` is Claude-only). Reserved Codex flags: `--json`, `-o`/`--output-last-message`, `-C`/`--cd`, `--ephemeral`. On Windows, start with `merc help`. See the [manual](docs/manual).
 
 ## Use with AI Agents
 
@@ -83,6 +94,6 @@ Full overview and architecture: [github.com/HiQ-AI](https://github.com/HiQ-AI)
 
 ## Security & License
 
-Merc stores session records and messages under `~/.local/state/merc` on macOS or `%LOCALAPPDATA%\merc` on Windows. Owner IDs group records; they are not credentials. Merc does not copy Claude credentials or change global settings. [Apache-2.0](LICENSE).
+Merc stores session records and messages under `~/.local/state/merc` on macOS or `%LOCALAPPDATA%\merc` on Windows. Owner IDs group records; they are not credentials. Merc does not copy Claude or Codex credentials or change global settings. [Apache-2.0](LICENSE).
 
 Merc was previously called `cc-pool`.

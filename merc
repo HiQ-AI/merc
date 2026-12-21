@@ -8,6 +8,8 @@ default_dir=$(pwd -P)
 fail() { printf 'merc: %s\n' "$*" >&2; exit 1; }
 has_controls() { [[ "$1" == *[[:cntrl:]]* ]]; }
 is_uuid() { [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
+is_engine() { [[ "$1" == claude || "$1" == codex ]]; }
+
 retry_failure() {
   local state=$1 input id error details now timestamp file
   local -a attempts=() delays=(30 60 120)
@@ -68,7 +70,159 @@ record_stop() {
 
 if [[ ${1:-} == --internal-stop && $# -eq 3 ]]; then record_stop "$2" "$3"; exit 0; fi
 
-validate_open_args() {
+codex_run() {
+  local state=$1 name=$2 prompt_file=$3
+  local record="$state/$name.session"
+  local args_file="$state/codex-args-$name.json"
+  local pid_file="$state/codex-pid-$name"
+  local log_file="$state/codex-log-$name.jsonl"
+  local err_file="$state/codex-err-$name.log"
+  local out_file="$state/codex-out-$name.txt"
+  local turn_file="$state/turn-$name.json"
+  local sid dir uuid launch_id engine launcher rc=0
+  local thread_id= msg= prev=0 seq now tmp rec_tmp arg val writable_roots_json=
+  local -a saved_args=() resume_args=() add_dirs=()
+
+  cleanup_codex_run() {
+    rm -f -- "$prompt_file" "$out_file"
+    if [[ -f "$pid_file" ]] && [[ "$(cat "$pid_file" 2>/dev/null || true)" == "$$" ]]; then
+      rm -f -- "$pid_file"
+    fi
+  }
+  trap cleanup_codex_run EXIT
+
+  read_record "$record"
+  launcher=$(command -v codex) || { printf 'codex is not on PATH\n' > "$err_file"; rc=127; }
+  if [[ -f "$args_file" ]]; then
+    while IFS= read -r -d '' arg; do
+      saved_args+=("$arg")
+    done < <(jq -j '.[] + "\u0000"' "$args_file" 2>/dev/null || true)
+  fi
+
+  : > "$log_file"
+  : > "$err_file"
+  : > "$out_file"
+
+  if (( rc == 0 )); then
+    set +e
+    if [[ -z "$uuid" || "$uuid" == - ]]; then
+      (cd -- "$dir" && "$launcher" exec --json -o "$out_file" "${saved_args[@]+"${saved_args[@]}"}" - < "$prompt_file" > "$log_file" 2> "$err_file")
+      rc=$?
+    else
+      local pending_sandbox=false pending_add_dir=false pending_color=false
+      for arg in "${saved_args[@]+"${saved_args[@]}"}"; do
+        if [[ "$pending_sandbox" == true ]]; then
+          pending_sandbox=false
+          resume_args+=(-c "sandbox_mode=\"$arg\"")
+          continue
+        fi
+        if [[ "$pending_add_dir" == true ]]; then
+          pending_add_dir=false
+          add_dirs+=("$arg")
+          continue
+        fi
+        if [[ "$pending_color" == true ]]; then
+          pending_color=false
+          continue
+        fi
+        case "$arg" in
+          -s|--sandbox) pending_sandbox=true ;;
+          --sandbox=*)
+            val=${arg#--sandbox=}
+            resume_args+=(-c "sandbox_mode=\"$val\"") ;;
+          --add-dir) pending_add_dir=true ;;
+          --add-dir=*) add_dirs+=("${arg#--add-dir=}") ;;
+          --color) pending_color=true ;;
+          --color=*) ;;
+          --approve-for-me) ;;
+          *) resume_args+=("$arg") ;;
+        esac
+      done
+      if (( ${#add_dirs[@]} > 0 )); then
+        writable_roots_json=$(jq -cn --args '$ARGS.positional' -- "${add_dirs[@]}")
+        resume_args+=(-c "sandbox_workspace_write.writable_roots=$writable_roots_json")
+      fi
+      (cd -- "$dir" && "$launcher" exec resume --json -o "$out_file" "${resume_args[@]+"${resume_args[@]}"}" "$uuid" - < "$prompt_file" > "$log_file" 2> "$err_file")
+      rc=$?
+    fi
+    set -e
+  fi
+
+  if [[ -s "$log_file" ]]; then
+    thread_id=$(jq -r 'select(.type=="thread.started" and (.thread_id // "") != "") | .thread_id' "$log_file" 2>/dev/null | head -n 1 || true)
+  fi
+  if [[ -n "$thread_id" && ( -z "$uuid" || "$uuid" == - ) && -f "$record" ]]; then
+    rec_tmp="$record.tmp.$$"
+    printf '%s\n%s\n%s\n%s\n%s\n' "$sid" "$dir" "$thread_id" "$launch_id" "$engine" > "$rec_tmp"
+    mv -f -- "$rec_tmp" "$record"
+    uuid=$thread_id
+  fi
+
+  if [[ -s "$out_file" ]]; then
+    msg=$(cat -- "$out_file")
+  elif [[ -s "$log_file" ]]; then
+    msg=$(jq -rs '
+      [ .[] | select(.type=="item.completed" and .item.type=="agent_message") | (.item.text // "") ] as $msgs
+      | if ($msgs | length) > 0 then $msgs[-1]
+        else
+          ( [ .[] | select(.type=="turn.failed") | (.error.message // "") ] | last // "" ) as $tf
+          | if $tf != "" then $tf
+            else ( [ .[] | select(.type=="error") | (.message // "") ] | last // "" )
+            end
+        end
+    ' "$log_file" 2>/dev/null || true)
+  fi
+  if [[ -z "$msg" && -s "$err_file" ]]; then
+    msg=$(tail -n 40 -- "$err_file")
+  fi
+  if [[ -z "$msg" && $rc -ne 0 ]]; then
+    msg="codex exited with status $rc"
+  fi
+
+  if [[ -f "$turn_file" ]]; then
+    prev=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
+  fi
+  [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
+  seq=$((prev + 1))
+  now=$(/bin/date +%s)
+  tmp="$turn_file.tmp.$$"
+  jq -n \
+    --arg name "$name" \
+    --arg sid "${uuid:--}" \
+    --argjson seq "$seq" \
+    --argjson timestamp "$now" \
+    --arg msg "$msg" \
+    --arg log "$log_file" \
+    --argjson exit_code "$rc" \
+    '{
+      name: $name,
+      session_id: (if $sid == "-" then "" else $sid end),
+      timestamp: $timestamp,
+      seq: $seq,
+      last_assistant_message: $msg,
+      transcript_path: $log,
+      engine: "codex",
+      exit_code: $exit_code
+    }' > "$tmp"
+  mv -f -- "$tmp" "$turn_file"
+}
+
+read_record() {
+  [[ -f "$1" && ! -L "$1" ]] || fail 'unsafe state entry'
+  engine=
+  { IFS= read -r sid; IFS= read -r dir; IFS= read -r uuid || true; IFS= read -r launch_id || true; IFS= read -r engine || true; } < "$1"
+  engine=${engine:-claude}
+  if [[ "$engine" == codex ]]; then
+    [[ "$sid" == codex ]] && is_uuid "$launch_id" || fail 'invalid codex session record'
+  else
+    [[ "$sid" != [A-Za-z0-9]* ]] || fail '旧 iTerm 记录，请手动关 tab，再移除对应记录'
+    [[ "$sid" =~ ^\$[0-9]+$ ]] && is_uuid "$launch_id" || fail 'invalid tmux session record'
+  fi
+}
+
+if [[ ${1:-} == --internal-codex-run && $# -eq 4 ]]; then codex_run "$2" "$3" "$4"; exit 0; fi
+
+validate_claude_open_args() {
   shift # name
   if [[ $# -gt 0 ]] && is_uuid "$1"; then shift; fi # resume: optional Claude session ID
   if [[ $# -gt 0 && "$1" != -- ]]; then shift; fi # optional directory
@@ -92,12 +246,33 @@ validate_open_args() {
     esac
   done
 }
+
+validate_codex_open_args() {
+  shift # name
+  if [[ $# -gt 0 ]] && is_uuid "$1"; then shift; fi # resume: optional Codex thread ID
+  if [[ $# -gt 0 && "$1" != -- ]]; then shift; fi # optional directory
+  if [[ $# -gt 0 ]]; then
+    [[ "$1" == -- ]] || fail 'extra Codex arguments must follow --'
+    shift
+  fi
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --json|--json=*|--ephemeral|--ephemeral=*|-o|--output-last-message|--output-last-message=*|-C|--cd|--cd=*)
+        fail 'reserved Codex argument; merc manages --json, -o, -C and session persistence' ;;
+      --*) ;;
+      -?*)
+        [[ "$arg" != *o* && "$arg" != *C* ]] || fail 'reserved Codex argument; merc manages --json, -o, -C and session persistence' ;;
+    esac
+  done
+}
+
 usage() {
   printf '%s\n' \
-    'Usage: merc [--owner <controller-id>] [--controller <session-name>] open <name> [dir] [-- <claude args...>]' \
+    'Usage: merc [--owner <controller-id>] [--controller <session-name>] [--engine <claude|codex>] open [--engine <claude|codex>] <name> [dir] [-- <engine args...>]' \
     '       merc version' \
     '       merc skill install [directory]' \
-    '       merc resume <name> [claude-session-uuid] [dir] [-- <claude args...>]' \
+    '       merc resume [--engine <claude|codex>] <name> [session-uuid] [dir] [-- <engine args...>]' \
     '       merc send <name> (<text> | --file <path> | -)' \
     '       merc read <name> [--pane] [--json]' \
     '       merc msg post --from NAME --to NAME [--kind post|info|done] BODY' \
@@ -116,38 +291,26 @@ usage() {
     'Each owner has a separate state namespace; use a fresh stable ID for this controller.' \
     'Without --owner only legacy unscoped records are addressable; agents must always pass --owner.' \
     'Owner IDs are non-secret labels, not authentication or a hostile-process security boundary.' \
-    'Only sessions opened by merc are addressable on the merc tmux socket.' \
-    'list STATE: open = Claude CLI runs in the owned pane; exited = pane remains, Claude does not;' \
-    '  closed = session is gone; unverified = the pane could not be inspected. busy/idle comes from ListAgents.' \
-    'Check ListAgents first: use clear/compact/close ONLY on idle sessions.' \
-    'The tool does not infer model idleness from terminal output.' \
-    'clear discards the active conversation context; compact summarizes it and may incur model costs.' \
-    'close ends the owned terminal session; do not use it on active work.' \
+    '--engine selects claude (default) or codex. On resume without --engine, the recorded engine is reused.' \
+    'claude engine: tmux-hosted interactive Claude CLI with session-only Stop and StopFailure retry hooks.' \
+    'codex engine: detached codex exec --json / codex exec resume writing compatible turn-<name>.json.' \
+    'list STATE: open = active/idle worker; running = codex turn in flight; exited = pane remains, Claude ended;' \
+    '  closed = session is gone; unverified = the pane could not be inspected. busy/idle for Claude comes from ListAgents.' \
+    'Check idle state first: use clear/compact/close ONLY on idle sessions.' \
     'Names: 1-64 ASCII letters/digits/dots/underscores/hyphens, starting alphanumeric.' \
     "Default directory: $default_dir" \
-    'Directory must already be trusted; otherwise Claude pauses at its native workspace-trust prompt.' \
-    'Launch: claude -n <name> --session-id <uuid> [extra args...] (uses your own Claude settings)' \
-    'resume reopens a closed session in a new tmux session: claude -n <name> --resume <uuid>.' \
-    'Without a UUID it uses the one recorded by open; a UUID adopts a session merc never opened.' \
-    'Session selection (--resume/--continue/--session-id/--fork-session, -r/-c) is reserved.' \
-    'No permission mode is forced; pass one explicitly after -- if wanted.' \
-    'open/resume defaults: local Claude model, --effort medium --autocompact 472k. Override after -- (e.g. -- --model opus).' \
-    'Adds session-only Stop and StopFailure retry hooks; --settings is reserved.' \
+    'claude defaults: local Claude model, --effort medium --autocompact 472k. Override after -- (e.g. -- --model opus).' \
+    'codex options after -- pass through (e.g. -- -m <model> --sandbox workspace-write --add-dir "$HOME/.local/state/merc").' \
+    '  Codex workers using merc msg under workspace-write need --add-dir "$HOME/.local/state/merc"' \
+    '  (or --dangerously-bypass-approvals-and-sandbox when explicitly authorized).' \
+    'Reserved claude flags: -n/--name, -p/--print, --bg/--background, -r/-c/--resume/--continue/--session-id/--fork-session, --settings.' \
+    'Reserved codex flags: --json, -o/--output-last-message, -C/--cd, --ephemeral.' \
     '--controller <session-name> on open/resume tells the worker to report decisions and blockers' \
-    '  to that session via SendMessage (or owner-scoped msg ask/post when unavailable).' \
-    'Print/background modes and overriding -n/--name are rejected, including attached/clustered forms.' \
-    'compact instructions must be one line; no arbitrary terminal-command subcommand.'
+    '  to that session via SendMessage (or owner-scoped msg ask/post when unavailable).'
 }
 
 base_env=("HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "SHELL=${SHELL:-/bin/zsh}" "PATH=$PATH")
 pool_tmux() { /usr/bin/env -i "${base_env[@]}" "TERM=${TERM:-xterm-256color}" LC_ALL=C tmux -L merc -f /dev/null "$@"; }
-
-read_record() {
-  [[ -f "$1" && ! -L "$1" ]] || fail 'unsafe state entry'
-  { IFS= read -r sid; IFS= read -r dir; IFS= read -r uuid || true; IFS= read -r launch_id || true; } < "$1"
-  [[ "$sid" != [A-Za-z0-9]* ]] || fail '旧 iTerm 记录，请手动关 tab，再移除对应记录'
-  [[ "$sid" =~ ^\$[0-9]+$ ]] && is_uuid "$launch_id" || fail 'invalid tmux session record'
-}
 
 read_panes() {
   panes=$(pool_tmux list-panes -a -F '#{session_id} #{pane_id} #{pane_dead} #{pane_pid} #{session_windows} #{window_panes} #{MERC_LAUNCH}' 2>&1) ||
@@ -173,9 +336,64 @@ session_status() {
   done <<< "$panes"
 }
 
+codex_pid_alive() {
+  local pf="$state/codex-pid-$1" pid=
+  [[ -f "$pf" ]] || return 1
+  IFS= read -r pid < "$pf" || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+write_controller_prompt() {
+  local target_name=$1 target_engine=$2 fallback target
+  local prompt_file="$state/controller-$target_name.md"
+  if [[ "$target_engine" == codex ]]; then
+    fallback="不要向用户提问，也不要停下来等用户回复"
+    if [[ -n "$owner" ]]; then
+      printf -v target '%q' "$controller"
+      fallback="中途提问或请主控拍板用 merc --owner $owner msg ask --from $target_name --to $target \"...\"，发进展用 merc --owner $owner msg post --from $target_name --to $target \"...\"，最终仍把结论写进回复结束本轮"
+    fi
+    cat > "$prompt_file" <<CODEX_CONTROLLER_PROMPT
+你是主控会话「${controller}」派出的 Codex 工作会话。主控是你的直接上级，任务、范围和决定由主控下达。需要决定、确认、有异议或受阻时，${fallback}；用户不在你的会话里操作。
+工作规矩：
+1. 范围：只做主控交代的事，做完就报，不另找活，不顺手重构。
+2. 不过度设计、防御、测试或验证；用最短路径核实真实结果。
+3. 汇报先结论，再给关键证据（提交号、回执、原始输出）；不复述过程。
+4. 不打印、提交或外泄密钥、令牌、密码或生产凭据。
+CODEX_CONTROLLER_PROMPT
+  else
+    fallback='直接把问题和需要拍板的选项写在最终回复里结束本轮'
+    if [[ -n "$owner" ]]; then
+      printf -v target '%q' "$controller"
+      fallback="中途提问或请主控拍板用 merc --owner $owner msg ask --from $target_name --to $target \"...\"，发进展用 merc --owner $owner msg post --from $target_name --to $target \"...\"，最终仍把结论写进回复结束本轮"
+    fi
+    cat > "$prompt_file" <<CONTROLLER_PROMPT
+你是主控会话「${controller}」派出的工作会话。主控是你的直接上级，任务、范围和决定由主控通过会话间消息下达。需要决定、确认、有异议或受阻时，优先用 SendMessage 报给「${controller}」（若当前环境无 SendMessage 或找不到该会话，${fallback}），不要向用户提问，也不要停下来等用户回复；用户不在你的会话里操作。权限弹窗和内置安全规则照常适用。工作规矩（主控验收时逐条对照 diff，违反的直接打回）：
+1. 范围：只做主控交代的事，做完就报，不另找活，不顺手重构，也不写没人要的文档、脚本或计划。
+2. 不过度设计：用现成的原生能力和成熟依赖，不为假想的将来加抽象层、配置项、开关、兼容层、适配器或框架；一处用到的逻辑不拆成通用模块；能删的代码先删。
+3. 不过度防御：只在真实外部边界校验（外部接口返回、模型生成的工具参数、用户材料、权限边界）。对自己的配置、自己部署的文件、内部调用不重复校验，不加属主、大小、字符集、交叉一致性检查。错误抛出，或去掉凭据后原样返回，不吞成统一话术。不加兜底分支、默认值回退、重试封顶或多种写法的回退解析。判断标准：删掉这一行会出现哪个真实故障，说不出就删。
+4. 不过度测试：不新增测试文件，除非主控明确要；不写同义断言、参数矩阵、为测试另造的 mock 或夹具；验证用现有入口跑一次能证明行为的最短路径。
+5. 不过度验证：同一事实核过一次就引用，不换角度反复核，不为求稳额外加验收项、门槛或等待；确定性失败改做法，不原样重跑。
+6. 代码不写注释；代码、PR、issue 和汇报里都不写免责条款、限制声明或“未验证/仅供参考”之类的铺垫。真有没做的事，一句话说清哪件没做。
+7. 审查只用能复现、或能从源码确定的缺陷退回，并给出触发条件和影响；“尚未排除”“未证明不可能”记成非阻断备注；改动放宽了限制不算问题。
+8. 汇报：先结论，再给关键证据（提交号、回执、原始输出）；不复述过程，不列计划，不写“我将……”，不重复已知状态，不问“是否需要”。
+9. 本机只做编辑和 git：不在本机构建或跑测试（Maven、Gradle、npm/Vite build、Docker 构建），不起虚拟机或容器（colima、lima、docker），不跑浏览器自动化（Playwright），不起数据库、缓存、对象存储等测试依赖，也不跑重计算。构建交给 PR 的 CI，行为验证在 UAT 环境或集群上做，每件事验一次。
+10. 生产共享入口（网关、ingress）和生产 Helm release 不动：不跑 helm upgrade 或 rollback；生产变更先报主控，经主控确认再做。
+CONTROLLER_PROMPT
+  fi
+}
+
 owner=
 controller=
-while [[ $# -gt 0 && ( "$1" == --owner || "$1" == --controller ) ]]; do
+engine_opt=
+while [[ $# -gt 0 && ( "$1" == --owner || "$1" == --controller || "$1" == --engine ) ]]; do
+  if [[ "$1" == --engine ]]; then
+    [[ -z "$engine_opt" ]] || fail 'duplicate --engine'
+    [[ $# -ge 2 && -n "$2" ]] || fail '--engine needs claude or codex'
+    engine_opt=$2; shift 2
+    is_engine "$engine_opt" || fail "invalid engine '$engine_opt'; use claude or codex"
+    continue
+  fi
   if [[ "$1" == --controller ]]; then
     [[ -z "$controller" ]] || fail 'duplicate --controller'
     [[ $# -ge 2 && -n "$2" ]] || fail '--controller needs the controlling session name'
@@ -209,7 +427,14 @@ case "$action" in
       printf 'Installed %s\n' "$target"
     fi
     exit 0 ;;
-  open|resume) [[ $# -ge 1 ]] || fail "$action needs a name" ;;
+  open|resume)
+    if [[ $# -gt 0 && "$1" == --engine ]]; then
+      [[ -z "$engine_opt" ]] || fail 'duplicate --engine'
+      [[ $# -ge 2 && -n "$2" ]] || fail '--engine needs claude or codex'
+      engine_opt=$2; shift 2
+      is_engine "$engine_opt" || fail "invalid engine '$engine_opt'; use claude or codex"
+    fi
+    [[ $# -ge 1 ]] || fail "$action needs a name" ;;
   clear|close) [[ $# -eq 1 ]] || fail "$action needs exactly one name" ;;
   compact) [[ $# -ge 1 && $# -le 2 ]] || fail 'compact needs name and optional one-line instructions' ;;
   send) [[ $# -ge 2 ]] || fail 'send needs name and message (or --file <path> or -)' ;;
@@ -219,7 +444,21 @@ case "$action" in
   list) [[ $# -eq 0 ]] || fail 'list takes no arguments' ;;
   *) usage >&2; exit 2 ;;
 esac
-if [[ "$action" == open || "$action" == resume ]]; then validate_open_args "$@"; fi
+
+if [[ "$action" == open ]]; then
+  if [[ "${engine_opt:-claude}" == codex ]]; then
+    validate_codex_open_args "$@"
+  else
+    validate_claude_open_args "$@"
+  fi
+fi
+if [[ "$action" == resume && -n "$engine_opt" ]]; then
+  if [[ "$engine_opt" == codex ]]; then
+    validate_codex_open_args "$@"
+  else
+    validate_claude_open_args "$@"
+  fi
+fi
 
 private_state_dir() {
   local path=$1
@@ -377,15 +616,20 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [[ "$action" == list ]]; then
-  printf 'NAME\tSTATE\tSESSION_ID\tCLAUDE_SESSION\tDIRECTORY\n'
+  printf 'NAME\tSTATE\tSESSION_ID\tCLAUDE_SESSION\tDIRECTORY\tENGINE\n'
   shopt -s nullglob
   records=("$state"/*.session)
   [[ ${#records[@]} -gt 0 ]] || exit 0
   read_panes
   for record in "${records[@]}"; do
     read_record "$record"
-    session_status
-    name=${record##*/}; printf '%s\t%s\t%s\t%s\t%s\n' "${name%.session}" "$status" "$sid" "${uuid:--}" "$dir"
+    name=${record##*/}; name=${name%.session}
+    if [[ "$engine" == codex ]]; then
+      if codex_pid_alive "$name"; then status=running; else status=open; fi
+    else
+      session_status
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$sid" "${uuid:--}" "$dir" "$engine"
   done
   exit 0
 fi
@@ -395,16 +639,71 @@ name=$1; shift
 record="$state/$name.session"
 [[ ! -L "$record" ]] || fail 'state record must not be a symlink'
 if [[ "$action" == open || "$action" == resume ]]; then
-  recorded_dir=; recorded_uuid=
+  recorded_dir=; recorded_uuid=; recorded_engine=
   if [[ -e "$record" ]]; then
     read_record "$record"
-    recorded_dir=$dir; recorded_uuid=$uuid
-    read_panes
-    session_status
-    [[ "$status" == closed ]] || fail "name '$name' is already open or unverified; use list/close before reusing it"
-    [[ "$action" == resume ]] || fail "'$name' has a stale record at $record; resume it, or inspect/remove that record before reusing the name (no terminal touched)"
+    recorded_dir=$dir; recorded_uuid=$uuid; recorded_engine=$engine
+    if [[ -n "$engine_opt" && "$engine_opt" != "$recorded_engine" ]]; then
+      fail "name '$name' uses engine '$recorded_engine', not '$engine_opt'"
+    fi
+    if [[ "$recorded_engine" == codex ]]; then
+      if codex_pid_alive "$name"; then
+        fail "name '$name' is currently running a codex turn; wait or close before reusing it"
+      fi
+      [[ "$action" == resume ]] || fail "'$name' has a stale record at $record; resume it, or inspect/remove that record before reusing the name"
+    else
+      read_panes
+      session_status
+      [[ "$status" == closed ]] || fail "name '$name' is already open or unverified; use list/close before reusing it"
+      [[ "$action" == resume ]] || fail "'$name' has a stale record at $record; resume it, or inspect/remove that record before reusing the name (no terminal touched)"
+    fi
+  fi
+  target_engine=${engine_opt:-${recorded_engine:-claude}}
+  if [[ "$action" == resume && -z "$engine_opt" ]]; then
+    if [[ "$target_engine" == codex ]]; then
+      validate_codex_open_args "$name" "$@"
+    else
+      validate_claude_open_args "$name" "$@"
+    fi
   fi
   uuid=
+  if [[ "$target_engine" == codex ]]; then
+    if [[ "$action" == resume ]]; then
+      if [[ $# -gt 0 ]] && is_uuid "$1"; then uuid=$1; shift; else uuid=$recorded_uuid; fi
+      [[ -n "$uuid" && "$uuid" != - ]] || fail "no Codex thread recorded for '$name'; pass the thread UUID to adopt one"
+      is_uuid "$uuid" || fail 'invalid recorded Codex thread ID'
+      uuid=$(printf '%s' "$uuid" | /usr/bin/tr 'A-F' 'a-f')
+    else
+      uuid='-'
+    fi
+    dir=${recorded_dir:-$default_dir}
+    if [[ $# -gt 0 && "$1" != -- ]]; then dir=$1; shift; fi
+    if [[ $# -gt 0 ]]; then
+      [[ "$1" == -- ]] || fail 'extra Codex arguments must follow --'
+      shift
+    fi
+    ! has_controls "$dir" || fail 'directory must not contain control characters'
+    [[ -d "$dir" ]] || fail "directory does not exist: $dir"
+    dir=$(cd -- "$dir" && pwd -P)
+    launcher=$(command -v codex) || fail 'codex is not on PATH'
+    [[ -x "$launcher" && "$launcher" == /* ]] || fail 'codex must resolve to an executable absolute path'
+    args_file="$state/codex-args-$name.json"
+    if (( $# > 0 )); then
+      printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]' > "$args_file.tmp.$$"
+    else
+      printf '[]\n' > "$args_file.tmp.$$"
+    fi
+    mv -f -- "$args_file.tmp.$$" "$args_file"
+    if [[ -n "$controller" ]]; then
+      write_controller_prompt "$name" codex
+    fi
+    launch_id=$(/usr/bin/uuidgen)
+    printf '%s\n%s\n%s\n%s\n%s\n' "codex" "$dir" "$uuid" "$launch_id" "codex" > "$record"
+    [[ "$action" == open ]] && verb=Opened || verb=Resumed
+    printf '%s %s\t%s\t%s\t%s\tcodex\n' "$verb" "$name" "codex" "$uuid" "$dir"
+    exit 0
+  fi
+
   if [[ "$action" == resume ]]; then
     if [[ $# -gt 0 ]] && is_uuid "$1"; then uuid=$1; shift; else uuid=$recorded_uuid; fi
     [[ -n "$uuid" ]] || fail "no Claude session recorded for '$name'; pass the session UUID to adopt one"
@@ -431,25 +730,8 @@ if [[ "$action" == open || "$action" == resume ]]; then
   [[ "$has_effort" == true ]] || claude_args+=(--effort medium)
   [[ "$has_autocompact" == true ]] || claude_args+=(--autocompact 472k)
   if [[ -n "$controller" ]]; then
+    write_controller_prompt "$name" claude
     prompt_file="$state/controller-$name.md"
-    fallback='直接把问题和需要拍板的选项写在最终回复里结束本轮'
-    if [[ -n "$owner" ]]; then
-      printf -v target '%q' "$controller"
-      fallback="中途提问或请主控拍板用 merc --owner $owner msg ask --from $name --to $target \"...\"，发进展用 merc --owner $owner msg post --from $name --to $target \"...\"，最终仍把结论写进回复结束本轮"
-    fi
-    cat > "$prompt_file" <<CONTROLLER_PROMPT
-你是主控会话「${controller}」派出的工作会话。主控是你的直接上级，任务、范围和决定由主控通过会话间消息下达。需要决定、确认、有异议或受阻时，优先用 SendMessage 报给「${controller}」（若当前环境无 SendMessage 或找不到该会话，${fallback}），不要向用户提问，也不要停下来等用户回复；用户不在你的会话里操作。权限弹窗和内置安全规则照常适用。工作规矩（主控验收时逐条对照 diff，违反的直接打回）：
-1. 范围：只做主控交代的事，做完就报，不另找活，不顺手重构，也不写没人要的文档、脚本或计划。
-2. 不过度设计：用现成的原生能力和成熟依赖，不为假想的将来加抽象层、配置项、开关、兼容层、适配器或框架；一处用到的逻辑不拆成通用模块；能删的代码先删。
-3. 不过度防御：只在真实外部边界校验（外部接口返回、模型生成的工具参数、用户材料、权限边界）。对自己的配置、自己部署的文件、内部调用不重复校验，不加属主、大小、字符集、交叉一致性检查。错误抛出，或去掉凭据后原样返回，不吞成统一话术。不加兜底分支、默认值回退、重试封顶或多种写法的回退解析。判断标准：删掉这一行会出现哪个真实故障，说不出就删。
-4. 不过度测试：不新增测试文件，除非主控明确要；不写同义断言、参数矩阵、为测试另造的 mock 或夹具；验证用现有入口跑一次能证明行为的最短路径。
-5. 不过度验证：同一事实核过一次就引用，不换角度反复核，不为求稳额外加验收项、门槛或等待；确定性失败改做法，不原样重跑。
-6. 代码不写注释；代码、PR、issue 和汇报里都不写免责条款、限制声明或“未验证/仅供参考”之类的铺垫。真有没做的事，一句话说清哪件没做。
-7. 审查只用能复现、或能从源码确定的缺陷退回，并给出触发条件和影响；“尚未排除”“未证明不可能”记成非阻断备注；改动放宽了限制不算问题。
-8. 汇报：先结论，再给关键证据（提交号、回执、原始输出）；不复述过程，不列计划，不写“我将……”，不重复已知状态，不问“是否需要”。
-9. 本机只做编辑和 git：不在本机构建或跑测试（Maven、Gradle、npm/Vite build、Docker 构建），不起虚拟机或容器（colima、lima、docker），不跑浏览器自动化（Playwright），不起数据库、缓存、对象存储等测试依赖，也不跑重计算。构建交给 PR 的 CI，行为验证在 UAT 环境或集群上做，每件事验一次。
-10. 生产共享入口（网关、ingress）和生产 Helm release 不动：不跑 helm upgrade 或 rollback；生产变更先报主控，经主控确认再做。
-CONTROLLER_PROMPT
     claude_args+=(--append-system-prompt-file "$prompt_file")
     [[ "$action" == open ]] || claude_args+=(--system-prompt-snapshot off)
   fi
@@ -512,6 +794,11 @@ if [[ "$action" == read ]]; then
     esac
   done
   if [[ "$want_pane" == true ]]; then
+    if [[ "$engine" == codex ]]; then
+      if [[ -s "$state/codex-log-$name.jsonl" ]]; then tail -n 100 -- "$state/codex-log-$name.jsonl"; fi
+      if [[ -s "$state/codex-err-$name.log" ]]; then tail -n 40 -- "$state/codex-err-$name.log"; fi
+      exit 0
+    fi
     read_panes
     session_status
     case "$status" in
@@ -571,10 +858,24 @@ if [[ "$action" == wait ]]; then
         exit 0
       fi
     fi
-    read_panes
-    session_status
-    if [[ "$status" == closed || "$status" == exited ]]; then
-      fail "'$name' exited before completing turn"
+    if [[ "$engine" == codex ]]; then
+      if ! codex_pid_alive "$name"; then
+        # Re-check turn file once after process exit before failing.
+        if [[ -f "$turn_file" ]]; then
+          cur_seq=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
+          if [[ "$cur_seq" =~ ^[0-9]+$ ]] && (( cur_seq > after_seq )); then
+            if [[ "$want_json" == true ]]; then cat -- "$turn_file"; else jq -r '.last_assistant_message // ""' "$turn_file"; fi
+            exit 0
+          fi
+        fi
+        fail "'$name' exited before completing turn"
+      fi
+    else
+      read_panes
+      session_status
+      if [[ "$status" == closed || "$status" == exited ]]; then
+        fail "'$name' exited before completing turn"
+      fi
     fi
     if [[ -n "$timeout" ]]; then
       elapsed=$(( $(/bin/date +%s) - start_ts ))
@@ -583,8 +884,73 @@ if [[ "$action" == wait ]]; then
         exit 124
       fi
     fi
-    sleep 1
+    sleep 0.5
   done
+fi
+
+if [[ "$engine" == codex ]]; then
+  if [[ "$action" == close ]]; then
+    if codex_pid_alive "$name"; then
+      pid=$(cat "$state/codex-pid-$name")
+      kill "$pid" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+      done
+    fi
+    rm -f -- "$record" "$turn_file" "$sent_seq_file" "$state/controller-$name.md" \
+      "$state/codex-args-$name.json" "$state/codex-pid-$name" \
+      "$state/codex-log-$name.jsonl" "$state/codex-err-$name.log" "$state/codex-out-$name.txt"
+    printf 'close submitted for %s\n' "$name"
+    exit 0
+  elif [[ "$action" == compact ]]; then
+    fail 'compact is only supported for claude engine'
+  elif [[ "$action" == clear ]]; then
+    codex_pid_alive "$name" && fail "'$name' is currently running a codex turn; wait or close first"
+    printf '%s\n%s\n%s\n%s\n%s\n' "codex" "$dir" "-" "$launch_id" "codex" > "$record.tmp.$$"
+    mv -f -- "$record.tmp.$$" "$record"
+    printf 'clear submitted for %s\n' "$name"
+    exit 0
+  elif [[ "$action" == send ]]; then
+    codex_pid_alive "$name" && fail "'$name' is currently running a codex turn; wait for it before sending again"
+    prompt_file="$state/codex-prompt-$name.$$"
+    if [[ "$1" == --file ]]; then
+      [[ $# -eq 2 && -f "$2" ]] || fail 'send --file needs an existing file path'
+      body_source=$2
+      [[ -s "$body_source" ]] || fail 'send message is empty'
+    elif [[ "$1" == - ]]; then
+      [[ $# -eq 1 ]] || fail 'send - accepts no extra arguments'
+      body_source=
+    else
+      [[ $# -eq 1 ]] || fail 'send accepts exactly one message argument (or --file <path> or -)'
+      [[ -n "$1" ]] || fail 'send message is empty'
+      body_source=inline
+    fi
+    : > "$prompt_file"
+    if [[ ( -z "$uuid" || "$uuid" == - ) && -f "$state/controller-$name.md" ]]; then
+      cat -- "$state/controller-$name.md" >> "$prompt_file"
+      printf '\n\n' >> "$prompt_file"
+    fi
+    if [[ "$body_source" == inline ]]; then
+      printf '%s' "$1" >> "$prompt_file"
+    elif [[ -n "$body_source" ]]; then
+      cat -- "$body_source" >> "$prompt_file"
+    else
+      cat >> "$prompt_file"
+    fi
+    [[ -s "$prompt_file" ]] || { rm -f -- "$prompt_file"; fail 'send message is empty'; }
+    after_seq=0
+    if [[ -f "$turn_file" ]]; then
+      after_seq=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
+    fi
+    [[ "$after_seq" =~ ^[0-9]+$ ]] || after_seq=0
+    printf '%s\n' "$after_seq" > "$sent_seq_file"
+    self=$(cd -- "$(dirname -- "$0")" && pwd -P)/${0##*/}
+    nohup /bin/bash "$self" --internal-codex-run "$state" "$name" "$prompt_file" >/dev/null 2>&1 < /dev/null &
+    printf '%s\n' "$!" > "$state/codex-pid-$name"
+    printf 'send submitted for %s (after_seq=%s)\n' "$name" "$after_seq"
+    exit 0
+  fi
 fi
 
 read_panes
