@@ -1,7 +1,7 @@
 ---
 name: merc
-description: Manage local Claude Code CLI and Codex CLI workers with merc. Use whenever the user mentions merc, asks to open/resume/compact/clear/close local terminal agents, or needs additional CLI sessions for delegation. Enforce controller ownership, explicit authorized unattended permissions, readiness checks, and safe cleanup. Not for Desktop session management, API agents, remote hosts, or changing global Claude/Codex settings.
-compatibility: macOS / Linux with tmux, jq and Bash, or Windows 11 with PowerShell 7.2+; installed merc, Claude Code 2.1.332+ (default engine) and/or Codex CLI (--engine codex); supports both native ListAgents/SendMessage (Claude) and external-controller merc send/wait/msg workflows.
+description: Manage local Claude Code CLI, Codex CLI and Gemini CLI workers with merc. Use whenever the user mentions merc, asks to open/resume/compact/clear/stop/close local terminal agents, or needs additional CLI sessions for delegation. Enforce controller ownership, explicit authorized unattended permissions, readiness checks, and safe cleanup. Not for Desktop session management, API agents, remote hosts, or changing global Claude/Codex/Gemini settings.
+compatibility: macOS / Linux with tmux, jq and Bash, or Windows 11 with PowerShell 7.2+; installed merc, Claude Code 2.1.332+ (default engine), Codex CLI (--engine codex), and/or Gemini CLI (--engine gemini); supports both native ListAgents/SendMessage (Claude) and external-controller merc send/wait/tail/stop/top/stats/msg workflows.
 ---
 
 # merc
@@ -27,18 +27,29 @@ The CLI separates state by owner to prevent accidental cross-controller manageme
 
 Use an already trusted project directory and the user's installed Claude or Codex configuration. Do not read/copy credentials, change global settings (`~/.claude/settings.json` or `~/.codex/config.toml`), auto-approve workspace trust or weaken PowerShell execution policy.
 
-### Selecting the engine (`--engine claude|codex`)
+### Selecting the engine (`--engine claude|codex|gemini`)
 
 - **Claude (default, `--engine claude`):** tmux-hosted interactive Claude Code CLI session (Windows: dedicated hidden console) with session-only `Stop` and `StopFailure` retry hooks.
-- **Codex (`--engine codex`):** detached turn runner invoking `codex exec --json` (first turn) and `codex exec resume --json` (subsequent turns), writing compatible `turn-<name>.json` events so `send`, `read`, `wait`, `resume`, `list`, `clear`, `close` and `merc msg` share the same owner-scoped contract. `list` appends an `ENGINE` column and reports `running` while a Codex turn is in flight. `compact` is Claude-only. On `resume`, the recorded engine is reused if `--engine` is omitted.
-- **Codex sandbox & `merc msg`:** under `--sandbox workspace-write`, pass `--add-dir "$HOME/.local/state/merc"` (macOS/Linux) or `--add-dir "$env:LOCALAPPDATA\merc"` (Windows) so the worker can append to `messages.jsonl`. `merc` preserves `--add-dir` on turn 1 and automatically translates `--sandbox` / `--add-dir` into `-c sandbox_mode=...` and `-c sandbox_workspace_write.writable_roots=[...]` on `codex exec resume` (stripping unsupported `--color` and `--approve-for-me`). For explicitly authorized unattended runs, `--dangerously-bypass-approvals-and-sandbox` may be passed after `--`.
-- **Reserved Codex flags:** `--json`, `-o`/`--output-last-message`, `-C`/`--cd`, `--ephemeral`.
+- **Codex (`--engine codex`):** detached turn runner invoking `codex exec --json` (first turn) and `codex exec resume --json` (subsequent turns), writing compatible `turn-<name>.json` and appending `turns-<name>.jsonl` history.
+- **Gemini (`--engine gemini`):** detached turn runner invoking `gemini --output-format stream-json` (first turn) and `gemini --resume <id> --output-format stream-json` (subsequent turns), writing the same turn/history contract.
+- **Shared detached-engine features:** `list` appends an `ENGINE` column and reports `running` while a turn is in flight; `tail <name> [-n N] [-f]` streams live progress; `stop <name>` interrupts the active turn while preserving the session ID; transient network/5xx errors auto-retry (`MERC_RETRY_DELAYS`, default `"30 60 120"`). `compact` is Claude-only. On `resume`, the recorded engine is reused if `--engine` is omitted.
+- **Flexible flags & presets:** on `open`/`resume`, `--engine`, `--controller`, `--dir`, `--preset`, and `--worktree` (`open` only) may appear in any order before `--`. Manage reusable presets with `merc preset set|list|show|rm` (stored in `${MERC_CONFIG_DIR:-$HOME/.config/merc}/presets.json` or `%APPDATA%\merc\presets.json`).
+- **Git worktrees:** pass `--worktree <branch>` on `open` to isolate a worker in its own worktree (metadata stored in `worktree-<name>.json`); pass `--cleanup-worktree` on `close` to remove it only when clean.
+- **Codex sandbox & `merc msg`:** under `--sandbox workspace-write`, pass `--add-dir "$HOME/.local/state/merc"` (macOS/Linux) or `--add-dir "$env:LOCALAPPDATA\merc"` (Windows) so the worker can append to `messages.jsonl`. `merc` translates `--sandbox` / `--add-dir` into `-c sandbox_mode=...` and `-c sandbox_workspace_write.writable_roots=[...]` on `codex exec resume` (stripping unsupported `--color` and `--approve-for-me`). For explicitly authorized unattended runs, `--dangerously-bypass-approvals-and-sandbox` may be passed after `--`.
+- **Reserved flags:** Codex (`--json`, `-o`/`--output-last-message`, `-C`/`--cd`, `--ephemeral`); Gemini (`--output-format`, `-o`, `-p`/`--prompt`, `-r`/`--resume`).
 
-macOS Codex example:
+macOS Codex example (with preset + worktree + flexible flags):
 
 ```bash
-merc --owner <controller-id> --controller lead open --engine codex <unique-worker-name> <trusted-project-dir> -- --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+merc preset set codex-dev --engine codex -- --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+merc --owner <controller-id> open <unique-worker-name> --preset codex-dev --controller lead --worktree feat/my-task --dir <repo-dir>
 ```
+
+### Observability & multi-worker watch
+
+- `merc --owner <id> msg watch --for lead --all [--since-now]` monitors the message board and every active worker in the owner namespace without listing `--worker` flags manually.
+- `merc --owner <id> top [--once] [--interval SEC] [--all-owners]` renders a zero-token terminal dashboard showing worker status, git branch/dirty count, pending `msg ask` items, and recent messages (interactive keys: `q` quit, `r` refresh, `a` reply latest ask).
+- `merc --owner <id> stats [--json] [--all-owners]` summarizes turns, errors, retries, token usage (`input`/`cached`/`output`), and total duration per worker.
 
 ### Claude unattended launch defaults
 

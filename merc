@@ -4,11 +4,50 @@ umask 077
 VERSION=${VERSION:-dev}
 
 state_root="$HOME/.local/state/merc"
+presets_file="${MERC_CONFIG_DIR:-$HOME/.config/merc}/presets.json"
 default_dir=$(pwd -P)
 fail() { printf 'merc: %s\n' "$*" >&2; exit 1; }
 has_controls() { [[ "$1" == *[[:cntrl:]]* ]]; }
 is_uuid() { [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
-is_engine() { [[ "$1" == claude || "$1" == codex ]]; }
+is_valid_name() { [[ ${#1} -le 64 && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+is_engine() { [[ "$1" == claude || "$1" == codex || "$1" == gemini ]]; }
+is_detached_engine() { [[ "$1" == codex || "$1" == gemini ]]; }
+now_ms() { jq -n 'now * 1000 | floor'; }
+expand_tilde_arg() {
+  case "$1" in
+    "~/"*) printf '%s/%s' "$HOME" "${1#~/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+is_transient_error() {
+  local low
+  low=$(printf '%s' "$1" | /usr/bin/tr 'A-Z' 'a-z')
+  if [[ "$low" =~ model_not_found|unauthorized|invalid_request|invalid_api_key|rate_limit|insufficient_quota|quota|permission\ denied|operation\ not\ permitted|401|403|429 ]]; then
+    return 1
+  fi
+  [[ "$low" =~ server_error|overloaded|500|502|503|504|econnreset|etimedout|connection\ reset|timed\ out|timeout|stream\ disconnected|unexpected\ eof|network\ error|socket\ hang\ up|temporarily\ unavailable|bad\ gateway|service\ unavailable ]]
+}
+
+load_retry_delays() {
+  local raw
+  retry_delays=()
+  if [[ -n "${MERC_RETRY_DELAYS+x}" ]]; then
+    raw=$MERC_RETRY_DELAYS
+  else
+    raw="30 60 120"
+  fi
+  [[ -n "$raw" ]] || return 0
+  local d
+  for d in $raw; do
+    [[ "$d" =~ ^[0-9]+$ ]] && retry_delays+=("$d")
+  done
+}
+
+append_turn_history() {
+  local hist=$1 json=$2
+  printf '%s\n' "$json" | jq -c . >> "$hist"
+}
 
 retry_failure() {
   local state=$1 input id error details now timestamp file
@@ -46,7 +85,8 @@ retry_failure() {
 if [[ ${1:-} == --internal-retry && $# -eq 2 ]]; then retry_failure "$2"; exit 0; fi
 
 record_stop() {
-  local state=$1 name=$2 input prev=0 seq now tmp file="$1/turn-$2.json"
+  local state=$1 name=$2 input prev=0 seq now tmp file="$1/turn-$2.json" hist="$1/turns-$2.jsonl"
+  local tpath usage_json='null' turn_json
   input=$(jq -c .)
   if [[ -f "$file" ]]; then
     prev=$(jq -r '.seq // 0' "$file" 2>/dev/null || printf '0')
@@ -54,21 +94,59 @@ record_stop() {
   [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
   seq=$((prev + 1))
   now=$(/bin/date +%s)
+  tpath=$(jq -r '.transcript_path // ""' <<< "$input" 2>/dev/null || true)
+  if [[ -n "$tpath" && -f "$tpath" && -r "$tpath" ]]; then
+    usage_json=$(jq -Rsc '
+      split("\n")
+      | map(try fromjson catch empty)
+      | map(select(.type == "assistant" and (.message.usage | type == "object")))
+      | reduce .[] as $item ({}; . + { (($item.message.id // ($item.uuid // ""))): $item.message.usage })
+      | [ to_entries[].value ]
+      | {
+          input_tokens: (map(.input_tokens // 0) | add // 0),
+          cached_tokens: (map(.cache_read_input_tokens // 0) | add // 0),
+          output_tokens: (map(.output_tokens // 0) | add // 0)
+        }
+    ' "$tpath" 2>/dev/null || printf 'null')
+  fi
+  [[ -n "$usage_json" ]] || usage_json='null'
   tmp="$file.tmp.$$"
-  jq -n --arg name "$name" --argjson seq "$seq" --argjson timestamp "$now" --argjson input "$input" '
+  turn_json=$(jq -cn \
+    --arg name "$name" \
+    --argjson seq "$seq" \
+    --argjson timestamp "$now" \
+    --argjson input "$input" \
+    --argjson usage "$usage_json" '
     {
       name: $name,
       session_id: ($input.session_id // ""),
       timestamp: $timestamp,
       seq: $seq,
       last_assistant_message: ($input.last_assistant_message // ""),
-      transcript_path: ($input.transcript_path // "")
-    }
-  ' > "$tmp"
+      transcript_path: ($input.transcript_path // ""),
+      engine: "claude",
+      exit_code: 0
+    } + (if $usage == null then {} else {usage: $usage} end)
+  ')
+  printf '%s\n' "$turn_json" > "$tmp"
   mv -f -- "$tmp" "$file"
+  append_turn_history "$hist" "$turn_json" || true
 }
 
 if [[ ${1:-} == --internal-stop && $# -eq 3 ]]; then record_stop "$2" "$3"; exit 0; fi
+
+read_record() {
+  [[ -f "$1" && ! -L "$1" ]] || fail 'unsafe state entry'
+  engine=
+  { IFS= read -r sid; IFS= read -r dir; IFS= read -r uuid || true; IFS= read -r launch_id || true; IFS= read -r engine || true; } < "$1"
+  engine=${engine:-claude}
+  if is_detached_engine "$engine"; then
+    [[ "$sid" == "$engine" ]] && is_uuid "$launch_id" || fail "invalid $engine session record"
+  else
+    [[ "$sid" != [A-Za-z0-9]* ]] || fail '旧 iTerm 记录，请手动关 tab，再移除对应记录'
+    [[ "$sid" =~ ^\$[0-9]+$ ]] && is_uuid "$launch_id" || fail 'invalid tmux session record'
+  fi
+}
 
 codex_run() {
   local state=$1 name=$2 prompt_file=$3
@@ -79,9 +157,11 @@ codex_run() {
   local err_file="$state/codex-err-$name.log"
   local out_file="$state/codex-out-$name.txt"
   local turn_file="$state/turn-$name.json"
+  local hist_file="$state/turns-$name.jsonl"
   local sid dir uuid launch_id engine launcher rc=0
   local thread_id= msg= prev=0 seq now tmp rec_tmp arg val writable_roots_json=
-  local -a saved_args=() resume_args=() add_dirs=()
+  local start_ms end_ms duration_ms retries=0 err_text= delay= usage_json='null' turn_json
+  local -a saved_args=() resume_args=() add_dirs=() retry_delays=()
 
   cleanup_codex_run() {
     rm -f -- "$prompt_file" "$out_file"
@@ -91,7 +171,9 @@ codex_run() {
   }
   trap cleanup_codex_run EXIT
 
+  start_ms=$(now_ms)
   read_record "$record"
+  load_retry_delays
   launcher=$(command -v codex) || { printf 'codex is not on PATH\n' > "$err_file"; rc=127; }
   if [[ -f "$args_file" ]]; then
     while IFS= read -r -d '' arg; do
@@ -104,11 +186,7 @@ codex_run() {
   : > "$out_file"
 
   if (( rc == 0 )); then
-    set +e
-    if [[ -z "$uuid" || "$uuid" == - ]]; then
-      (cd -- "$dir" && "$launcher" exec --json -o "$out_file" "${saved_args[@]+"${saved_args[@]}"}" - < "$prompt_file" > "$log_file" 2> "$err_file")
-      rc=$?
-    else
+    if [[ -n "$uuid" && "$uuid" != - ]]; then
       local pending_sandbox=false pending_add_dir=false pending_color=false
       for arg in "${saved_args[@]+"${saved_args[@]}"}"; do
         if [[ "$pending_sandbox" == true ]]; then
@@ -142,20 +220,47 @@ codex_run() {
         writable_roots_json=$(jq -cn --args '$ARGS.positional' -- "${add_dirs[@]}")
         resume_args+=(-c "sandbox_workspace_write.writable_roots=$writable_roots_json")
       fi
-      (cd -- "$dir" && "$launcher" exec resume --json -o "$out_file" "${resume_args[@]+"${resume_args[@]}"}" "$uuid" - < "$prompt_file" > "$log_file" 2> "$err_file")
-      rc=$?
     fi
-    set -e
-  fi
 
-  if [[ -s "$log_file" ]]; then
-    thread_id=$(jq -r 'select(.type=="thread.started" and (.thread_id // "") != "") | .thread_id' "$log_file" 2>/dev/null | head -n 1 || true)
-  fi
-  if [[ -n "$thread_id" && ( -z "$uuid" || "$uuid" == - ) && -f "$record" ]]; then
-    rec_tmp="$record.tmp.$$"
-    printf '%s\n%s\n%s\n%s\n%s\n' "$sid" "$dir" "$thread_id" "$launch_id" "$engine" > "$rec_tmp"
-    mv -f -- "$rec_tmp" "$record"
-    uuid=$thread_id
+    while true; do
+      : > "$log_file"
+      : > "$err_file"
+      : > "$out_file"
+      set +e
+      if [[ -z "$uuid" || "$uuid" == - ]]; then
+        (cd -- "$dir" && "$launcher" exec --json -o "$out_file" "${saved_args[@]+"${saved_args[@]}"}" - < "$prompt_file" > "$log_file" 2> "$err_file")
+        rc=$?
+      else
+        (cd -- "$dir" && "$launcher" exec resume --json -o "$out_file" "${resume_args[@]+"${resume_args[@]}"}" "$uuid" - < "$prompt_file" > "$log_file" 2> "$err_file")
+        rc=$?
+      fi
+      set -e
+
+      if [[ -s "$log_file" ]]; then
+        thread_id=$(jq -r 'select(.type=="thread.started" and (.thread_id // "") != "") | .thread_id' "$log_file" 2>/dev/null | head -n 1 || true)
+        if [[ -n "$thread_id" && ( -z "$uuid" || "$uuid" == - ) && -f "$record" ]]; then
+          rec_tmp="$record.tmp.$$"
+          printf '%s\n%s\n%s\n%s\n%s\n' "$sid" "$dir" "$thread_id" "$launch_id" "$engine" > "$rec_tmp"
+          mv -f -- "$rec_tmp" "$record"
+          uuid=$thread_id
+        fi
+      fi
+
+      if (( rc == 0 )); then break; fi
+      err_text=
+      [[ -s "$err_file" ]] && err_text+=$(tail -n 40 -- "$err_file")
+      if [[ -s "$log_file" ]]; then
+        err_text+=$'\n'$(jq -rs '[.[] | select(.type=="turn.failed" or .type=="error") | (.error.message // .message // "")] | join("\n")' "$log_file" 2>/dev/null || true)
+      fi
+      if (( retries < ${#retry_delays[@]} )) && is_transient_error "$err_text"; then
+        delay=${retry_delays[retries]}
+        retries=$((retries + 1))
+        printf '[merc] transient error (rc=%s), retrying in %ss (attempt %s/%s)\n' "$rc" "$delay" "$retries" "${#retry_delays[@]}" >> "$err_file"
+        sleep "$delay"
+        continue
+      fi
+      break
+    done
   fi
 
   if [[ -s "$out_file" ]]; then
@@ -179,6 +284,24 @@ codex_run() {
     msg="codex exited with status $rc"
   fi
 
+  if [[ -s "$log_file" ]]; then
+    usage_json=$(jq -rs '
+      [ .[] | select(.type=="turn.completed" and (.usage | type == "object")) | .usage ]
+      | if length == 0 then null
+        else {
+          input_tokens: (map(.input_tokens // 0) | add // 0),
+          cached_tokens: (map(.cached_input_tokens // 0) | add // 0),
+          output_tokens: (map(.output_tokens // 0) | add // 0)
+        }
+        end
+    ' "$log_file" 2>/dev/null || printf 'null')
+  fi
+  [[ -n "$usage_json" ]] || usage_json='null'
+
+  end_ms=$(now_ms)
+  duration_ms=$((end_ms - start_ms))
+  (( duration_ms >= 0 )) || duration_ms=0
+
   if [[ -f "$turn_file" ]]; then
     prev=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
   fi
@@ -186,7 +309,7 @@ codex_run() {
   seq=$((prev + 1))
   now=$(/bin/date +%s)
   tmp="$turn_file.tmp.$$"
-  jq -n \
+  turn_json=$(jq -cn \
     --arg name "$name" \
     --arg sid "${uuid:--}" \
     --argjson seq "$seq" \
@@ -194,6 +317,9 @@ codex_run() {
     --arg msg "$msg" \
     --arg log "$log_file" \
     --argjson exit_code "$rc" \
+    --argjson duration_ms "$duration_ms" \
+    --argjson retries "$retries" \
+    --argjson usage "$usage_json" \
     '{
       name: $name,
       session_id: (if $sid == "-" then "" else $sid end),
@@ -202,34 +328,187 @@ codex_run() {
       last_assistant_message: $msg,
       transcript_path: $log,
       engine: "codex",
-      exit_code: $exit_code
-    }' > "$tmp"
+      exit_code: $exit_code,
+      duration_ms: $duration_ms,
+      retries: $retries
+    } + (if $usage == null then {} else {usage: $usage} end)')
+  printf '%s\n' "$turn_json" > "$tmp"
   mv -f -- "$tmp" "$turn_file"
+  append_turn_history "$hist_file" "$turn_json" || true
 }
 
-read_record() {
-  [[ -f "$1" && ! -L "$1" ]] || fail 'unsafe state entry'
-  engine=
-  { IFS= read -r sid; IFS= read -r dir; IFS= read -r uuid || true; IFS= read -r launch_id || true; IFS= read -r engine || true; } < "$1"
-  engine=${engine:-claude}
-  if [[ "$engine" == codex ]]; then
-    [[ "$sid" == codex ]] && is_uuid "$launch_id" || fail 'invalid codex session record'
-  else
-    [[ "$sid" != [A-Za-z0-9]* ]] || fail '旧 iTerm 记录，请手动关 tab，再移除对应记录'
-    [[ "$sid" =~ ^\$[0-9]+$ ]] && is_uuid "$launch_id" || fail 'invalid tmux session record'
+gemini_run() {
+  local state=$1 name=$2 prompt_file=$3
+  local record="$state/$name.session"
+  local args_file="$state/gemini-args-$name.json"
+  local pid_file="$state/gemini-pid-$name"
+  local log_file="$state/gemini-log-$name.jsonl"
+  local err_file="$state/gemini-err-$name.log"
+  local turn_file="$state/turn-$name.json"
+  local hist_file="$state/turns-$name.jsonl"
+  local sid dir uuid launch_id engine launcher rc=0
+  local g_sid= msg= prev=0 seq now tmp rec_tmp arg
+  local start_ms end_ms duration_ms retries=0 err_text= delay= usage_json='null' turn_json
+  local prompt_bytes=0 use_stdin=false prompt_arg=
+  local -a saved_args=() retry_delays=() cmd_args=()
+
+  cleanup_gemini_run() {
+    rm -f -- "$prompt_file"
+    if [[ -f "$pid_file" ]] && [[ "$(cat "$pid_file" 2>/dev/null || true)" == "$$" ]]; then
+      rm -f -- "$pid_file"
+    fi
+  }
+  trap cleanup_gemini_run EXIT
+
+  start_ms=$(now_ms)
+  read_record "$record"
+  load_retry_delays
+  launcher=$(command -v gemini) || { printf 'gemini is not on PATH\n' > "$err_file"; rc=127; }
+  if [[ -f "$args_file" ]]; then
+    while IFS= read -r -d '' arg; do
+      saved_args+=("$arg")
+    done < <(jq -j '.[] + "\u0000"' "$args_file" 2>/dev/null || true)
   fi
+
+  prompt_bytes=$(wc -c < "$prompt_file" | tr -d ' ')
+  if (( prompt_bytes <= 65536 )); then
+    prompt_arg=$(cat -- "$prompt_file")
+    use_stdin=false
+  else
+    prompt_arg='Follow the instructions on stdin.'
+    use_stdin=true
+  fi
+
+  : > "$log_file"
+  : > "$err_file"
+
+  if (( rc == 0 )); then
+    while true; do
+      : > "$log_file"
+      : > "$err_file"
+      cmd_args=()
+      if [[ -n "$uuid" && "$uuid" != - ]]; then
+        cmd_args+=(--resume "$uuid")
+      fi
+      cmd_args+=(--output-format stream-json)
+      if (( ${#saved_args[@]} > 0 )); then
+        cmd_args+=("${saved_args[@]}")
+      fi
+      cmd_args+=(-p "$prompt_arg")
+
+      set +e
+      if [[ "$use_stdin" == true ]]; then
+        (cd -- "$dir" && "$launcher" "${cmd_args[@]}" < "$prompt_file" > "$log_file" 2> "$err_file")
+        rc=$?
+      else
+        (cd -- "$dir" && "$launcher" "${cmd_args[@]}" < /dev/null > "$log_file" 2> "$err_file")
+        rc=$?
+      fi
+      set -e
+
+      if [[ -s "$log_file" ]]; then
+        g_sid=$(jq -r 'select(.type=="init") | (.session_id // .sessionId // "") | select(. != "")' "$log_file" 2>/dev/null | head -n 1 || true)
+        if [[ -n "$g_sid" && ( -z "$uuid" || "$uuid" == - ) && -f "$record" ]]; then
+          rec_tmp="$record.tmp.$$"
+          printf '%s\n%s\n%s\n%s\n%s\n' "$sid" "$dir" "$g_sid" "$launch_id" "$engine" > "$rec_tmp"
+          mv -f -- "$rec_tmp" "$record"
+          uuid=$g_sid
+        fi
+      fi
+
+      if (( rc == 0 )); then break; fi
+      err_text=
+      [[ -s "$err_file" ]] && err_text+=$(tail -n 40 -- "$err_file")
+      if [[ -s "$log_file" ]]; then
+        err_text+=$'\n'$(jq -rs '[.[] | select(.type=="error") | (.message // .error // "")] | join("\n")' "$log_file" 2>/dev/null || true)
+      fi
+      if (( retries < ${#retry_delays[@]} )) && is_transient_error "$err_text"; then
+        delay=${retry_delays[retries]}
+        retries=$((retries + 1))
+        printf '[merc] transient error (rc=%s), retrying in %ss (attempt %s/%s)\n' "$rc" "$delay" "$retries" "${#retry_delays[@]}" >> "$err_file"
+        sleep "$delay"
+        continue
+      fi
+      break
+    done
+  fi
+
+  if [[ -s "$log_file" ]]; then
+    msg=$(jq -rs '
+      ( [ .[] | select(.type=="message" and (.role=="assistant" or .role=="model")) | (if (.content | type) == "string" then .content else "" end) ] | join("") ) as $m
+      | if $m != "" then $m
+        else
+          ( [ .[] | select(.type=="result") | (.response // .result // "") ] | map(select(type=="string" and . != "")) | last // "" ) as $r
+          | if $r != "" then $r
+            else ( [ .[] | select(.type=="error") | (if (.message | type) == "string" then .message elif (.error | type) == "string" then .error else "" end) ] | map(select(. != "")) | last // "" )
+            end
+        end
+    ' "$log_file" 2>/dev/null || true)
+  fi
+  if [[ -z "$msg" && -s "$err_file" ]]; then
+    msg=$(tail -n 40 -- "$err_file")
+  fi
+  if [[ -z "$msg" && $rc -ne 0 ]]; then
+    msg="gemini exited with status $rc"
+  fi
+
+  if [[ -s "$log_file" ]]; then
+    usage_json=$(jq -rs '
+      [ .[] | select(.type=="result") | (.stats // .usage // null) | select(type=="object") ]
+      | if length == 0 then null
+        else {
+          input_tokens: (map(.input_tokens // .prompt_tokens // 0) | add // 0),
+          cached_tokens: (map(.cached_tokens // .cached // 0) | add // 0),
+          output_tokens: (map(.output_tokens // .candidates_tokens // 0) | add // 0)
+        }
+        end
+    ' "$log_file" 2>/dev/null || printf 'null')
+  fi
+  [[ -n "$usage_json" ]] || usage_json='null'
+
+  end_ms=$(now_ms)
+  duration_ms=$((end_ms - start_ms))
+  (( duration_ms >= 0 )) || duration_ms=0
+
+  if [[ -f "$turn_file" ]]; then
+    prev=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
+  fi
+  [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
+  seq=$((prev + 1))
+  now=$(/bin/date +%s)
+  tmp="$turn_file.tmp.$$"
+  turn_json=$(jq -cn \
+    --arg name "$name" \
+    --arg sid "${uuid:--}" \
+    --argjson seq "$seq" \
+    --argjson timestamp "$now" \
+    --arg msg "$msg" \
+    --arg log "$log_file" \
+    --argjson exit_code "$rc" \
+    --argjson duration_ms "$duration_ms" \
+    --argjson retries "$retries" \
+    --argjson usage "$usage_json" \
+    '{
+      name: $name,
+      session_id: (if $sid == "-" then "" else $sid end),
+      timestamp: $timestamp,
+      seq: $seq,
+      last_assistant_message: $msg,
+      transcript_path: $log,
+      engine: "gemini",
+      exit_code: $exit_code,
+      duration_ms: $duration_ms,
+      retries: $retries
+    } + (if $usage == null then {} else {usage: $usage} end)')
+  printf '%s\n' "$turn_json" > "$tmp"
+  mv -f -- "$tmp" "$turn_file"
+  append_turn_history "$hist_file" "$turn_json" || true
 }
 
 if [[ ${1:-} == --internal-codex-run && $# -eq 4 ]]; then codex_run "$2" "$3" "$4"; exit 0; fi
+if [[ ${1:-} == --internal-gemini-run && $# -eq 4 ]]; then gemini_run "$2" "$3" "$4"; exit 0; fi
 
 validate_claude_open_args() {
-  shift # name
-  if [[ $# -gt 0 ]] && is_uuid "$1"; then shift; fi # resume: optional Claude session ID
-  if [[ $# -gt 0 && "$1" != -- ]]; then shift; fi # optional directory
-  if [[ $# -gt 0 ]]; then
-    [[ "$1" == -- ]] || fail 'extra Claude arguments must follow --'
-    shift
-  fi
   local arg
   for arg in "$@"; do
     case "$arg" in
@@ -240,7 +519,6 @@ validate_claude_open_args() {
       --settings|--settings=*) fail 'reserved Claude settings argument; merc installs session-only Stop and StopFailure hooks' ;;
       --*) ;;
       -?*)
-        # Includes attached values and short-option clusters, e.g. -nother, -ptext, -cp.
         [[ "$arg" != *n* && "$arg" != *p* ]] || fail 'reserved Claude mode/name argument; print/background and name overrides are not allowed'
         [[ "$arg" != *r* && "$arg" != *c* ]] || fail 'reserved Claude session argument; merc assigns the session ID (use merc resume)' ;;
     esac
@@ -248,13 +526,6 @@ validate_claude_open_args() {
 }
 
 validate_codex_open_args() {
-  shift # name
-  if [[ $# -gt 0 ]] && is_uuid "$1"; then shift; fi # resume: optional Codex thread ID
-  if [[ $# -gt 0 && "$1" != -- ]]; then shift; fi # optional directory
-  if [[ $# -gt 0 ]]; then
-    [[ "$1" == -- ]] || fail 'extra Codex arguments must follow --'
-    shift
-  fi
   local arg
   for arg in "$@"; do
     case "$arg" in
@@ -267,46 +538,61 @@ validate_codex_open_args() {
   done
 }
 
+validate_gemini_open_args() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --output-format|--output-format=*|-o|-o*|-p|--prompt|--prompt=*|-r|--resume|--resume=*)
+        fail 'reserved Gemini argument; merc manages --output-format, -p and --resume' ;;
+    esac
+  done
+}
+
+validate_engine_args() {
+  local eng=$1; shift
+  case "$eng" in
+    codex) validate_codex_open_args "$@" ;;
+    gemini) validate_gemini_open_args "$@" ;;
+    *) validate_claude_open_args "$@" ;;
+  esac
+}
+
 usage() {
   printf '%s\n' \
-    'Usage: merc [--owner <controller-id>] [--controller <session-name>] [--engine <claude|codex>] open [--engine <claude|codex>] <name> [dir] [-- <engine args...>]' \
+    'Usage: merc [--owner <id>] [--controller <name>] [--engine <claude|codex|gemini>] [--preset <name>] <command> ...' \
     '       merc version' \
     '       merc skill install [directory]' \
-    '       merc resume [--engine <claude|codex>] <name> [session-uuid] [dir] [-- <engine args...>]' \
+    '       merc preset list | show <name> | rm <name> | set <name> --engine <eng> [-- <args...>]' \
+    '       merc open <name> [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [--worktree <branch>] [-- <args...>]' \
+    '       merc resume <name> [uuid] [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [-- <args...>]' \
     '       merc send <name> (<text> | --file <path> | -)' \
     '       merc read <name> [--pane] [--json]' \
+    '       merc tail <name> [-n <lines>] [-f|--follow]' \
+    '       merc stop <name>' \
+    '       merc wait <name> [--after <seq>] [--timeout <sec>] [--json]' \
+    '       merc clear <name>' \
+    '       merc compact <name> [instructions]' \
+    '       merc close <name> [--cleanup-worktree]' \
+    '       merc list' \
+    '       merc top [--once] [--interval <sec>] [--all-owners]' \
+    '       merc stats [--json] [--all-owners]' \
     '       merc msg post --from NAME --to NAME [--kind post|info|done] BODY' \
     '       merc msg ask --from NAME --to NAME [--timeout SEC] [--notify] BODY' \
     '       merc msg reply --from NAME --to-msg ID BODY  (BODY: text, --file PATH or -)' \
     '       merc msg inbox --for NAME [--after SEQ]' \
-    '       merc msg watch --for NAME [--after SEQ] [--timeout SEC] [--worker NAME[:SEQ]]...' \
+    '       merc msg watch --for NAME [--after SEQ] [--timeout SEC] [--all] [--since-now] [--worker NAME[:SEQ]]...' \
     '       merc msg log [--limit 20]' \
-    '       merc wait <name> [--after <seq>] [--timeout <sec>] [--json]' \
-    '       merc clear <name>' \
-    '       merc compact <name> [instructions]' \
-    '       merc close <name>' \
-    '       merc list' \
     '' \
-    'Use --owner <controller-id> before any command, including list/resume/send/read/wait/clear/compact/close.' \
-    'Each owner has a separate state namespace; use a fresh stable ID for this controller.' \
-    'Without --owner only legacy unscoped records are addressable; agents must always pass --owner.' \
-    'Owner IDs are non-secret labels, not authentication or a hostile-process security boundary.' \
-    '--engine selects claude (default) or codex. On resume without --engine, the recorded engine is reused.' \
-    'claude engine: tmux-hosted interactive Claude CLI with session-only Stop and StopFailure retry hooks.' \
-    'codex engine: detached codex exec --json / codex exec resume writing compatible turn-<name>.json.' \
-    'list STATE: open = active/idle worker; running = codex turn in flight; exited = pane remains, Claude ended;' \
-    '  closed = session is gone; unverified = the pane could not be inspected. busy/idle for Claude comes from ListAgents.' \
-    'Check idle state first: use clear/compact/close ONLY on idle sessions.' \
-    'Names: 1-64 ASCII letters/digits/dots/underscores/hyphens, starting alphanumeric.' \
-    "Default directory: $default_dir" \
-    'claude defaults: local Claude model, --effort medium --autocompact 472k. Override after -- (e.g. -- --model opus).' \
-    'codex options after -- pass through (e.g. -- -m <model> --sandbox workspace-write --add-dir "$HOME/.local/state/merc").' \
-    '  Codex workers using merc msg under workspace-write need --add-dir "$HOME/.local/state/merc"' \
+    '--engine selects claude (default), codex, or gemini. On resume without --engine, the recorded engine is reused.' \
+    'On open/resume, --engine/--controller/--dir/--preset/--worktree are accepted in any order before --.' \
+    'Codex workers using merc msg under --sandbox workspace-write need --add-dir "$HOME/.local/state/merc"' \
     '  (or --dangerously-bypass-approvals-and-sandbox when explicitly authorized).' \
+    'Detached engines (codex, gemini) auto-retry transient errors (MERC_RETRY_DELAYS, default "30 60 120").' \
     'Reserved claude flags: -n/--name, -p/--print, --bg/--background, -r/-c/--resume/--continue/--session-id/--fork-session, --settings.' \
     'Reserved codex flags: --json, -o/--output-last-message, -C/--cd, --ephemeral.' \
-    '--controller <session-name> on open/resume tells the worker to report decisions and blockers' \
-    '  to that session via SendMessage (or owner-scoped msg ask/post when unavailable).'
+    'Reserved gemini flags: --output-format, -o, -p/--prompt, -r/--resume.' \
+    "Presets file: $presets_file" \
+    "Default directory: $default_dir"
 }
 
 base_env=("HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "SHELL=${SHELL:-/bin/zsh}" "PATH=$PATH")
@@ -336,31 +622,35 @@ session_status() {
   done <<< "$panes"
 }
 
-codex_pid_alive() {
-  local pf="$state/codex-pid-$1" pid=
+detached_pid_alive() {
+  local eng=$1 nm=$2 pf pid=
+  pf="$state/${eng}-pid-$nm"
   [[ -f "$pf" ]] || return 1
-  IFS= read -r pid < "$pf" || return 1
+  IFS= read -r pid < "$pf" || true
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null
 }
 
+codex_pid_alive() { detached_pid_alive codex "$1"; }
+
 write_controller_prompt() {
-  local target_name=$1 target_engine=$2 fallback target
+  local target_name=$1 target_engine=$2 fallback target eng_label
   local prompt_file="$state/controller-$target_name.md"
-  if [[ "$target_engine" == codex ]]; then
+  if is_detached_engine "$target_engine"; then
+    [[ "$target_engine" == gemini ]] && eng_label=Gemini || eng_label=Codex
     fallback="不要向用户提问，也不要停下来等用户回复"
     if [[ -n "$owner" ]]; then
       printf -v target '%q' "$controller"
       fallback="中途提问或请主控拍板用 merc --owner $owner msg ask --from $target_name --to $target \"...\"，发进展用 merc --owner $owner msg post --from $target_name --to $target \"...\"，最终仍把结论写进回复结束本轮"
     fi
-    cat > "$prompt_file" <<CODEX_CONTROLLER_PROMPT
-你是主控会话「${controller}」派出的 Codex 工作会话。主控是你的直接上级，任务、范围和决定由主控下达。需要决定、确认、有异议或受阻时，${fallback}；用户不在你的会话里操作。
+    cat > "$prompt_file" <<DETACHED_CONTROLLER_PROMPT
+你是主控会话「${controller}」派出的 ${eng_label} 工作会话。主控是你的直接上级，任务、范围和决定由主控下达。需要决定、确认、有异议或受阻时，${fallback}；用户不在你的会话里操作。
 工作规矩：
 1. 范围：只做主控交代的事，做完就报，不另找活，不顺手重构。
 2. 不过度设计、防御、测试或验证；用最短路径核实真实结果。
 3. 汇报先结论，再给关键证据（提交号、回执、原始输出）；不复述过程。
 4. 不打印、提交或外泄密钥、令牌、密码或生产凭据。
-CODEX_CONTROLLER_PROMPT
+DETACHED_CONTROLLER_PROMPT
   else
     fallback='直接把问题和需要拍板的选项写在最终回复里结束本轮'
     if [[ -n "$owner" ]]; then
@@ -383,82 +673,79 @@ CONTROLLER_PROMPT
   fi
 }
 
-owner=
-controller=
-engine_opt=
-while [[ $# -gt 0 && ( "$1" == --owner || "$1" == --controller || "$1" == --engine ) ]]; do
-  if [[ "$1" == --engine ]]; then
-    [[ -z "$engine_opt" ]] || fail 'duplicate --engine'
-    [[ $# -ge 2 && -n "$2" ]] || fail '--engine needs claude or codex'
-    engine_opt=$2; shift 2
-    is_engine "$engine_opt" || fail "invalid engine '$engine_opt'; use claude or codex"
-    continue
+preset_load_file() {
+  if [[ -f "$presets_file" ]]; then
+    jq -e 'if type == "object" then . else error("invalid") end' "$presets_file" 2>/dev/null || fail "invalid presets file: $presets_file"
+  else
+    printf '{}\n'
   fi
-  if [[ "$1" == --controller ]]; then
-    [[ -z "$controller" ]] || fail 'duplicate --controller'
-    [[ $# -ge 2 && -n "$2" ]] || fail '--controller needs the controlling session name'
-    controller=$2; shift 2
-    [[ ${#controller} -le 64 ]] && ! has_controls "$controller" || fail 'invalid controller name; use one line of at most 64 characters'
-    continue
-  fi
-  [[ -z "$owner" ]] || fail 'duplicate --owner'
-  [[ $# -ge 2 ]] || fail '--owner needs a controller ID'
-  owner=$2; shift 2
-  [[ ${#owner} -le 64 && "$owner" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail 'invalid owner ID; use 1-64 ASCII letters/digits/dots/underscores/hyphens, starting alphanumeric'
-  owner=$(printf '%s' "$owner" | /usr/bin/tr 'A-Z' 'a-z')
-done
-[[ $# -gt 0 ]] || { usage; exit 2; }
-action=$1; shift
-case "$action" in
-  help|-h|--help) usage; exit 0 ;;
-  version)
-    [[ $# -eq 0 ]] || fail 'version takes no arguments'
-    printf '%s\n' "$VERSION"
-    exit 0 ;;
-  skill)
-    [[ ${1:-} == install && $# -le 2 ]] || fail 'usage: merc skill install [directory]'
-    dest=${2:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc}
-    target="$dest/SKILL.md"
-    if [[ -s "$target" || -L "$target" ]]; then
-      printf 'Kept existing %s\n' "$target"
-    else
-      mkdir -p -- "$dest"
-      cp "$(dirname "$0")/skills/merc/SKILL.md" "$target"
-      printf 'Installed %s\n' "$target"
-    fi
-    exit 0 ;;
-  open|resume)
-    if [[ $# -gt 0 && "$1" == --engine ]]; then
-      [[ -z "$engine_opt" ]] || fail 'duplicate --engine'
-      [[ $# -ge 2 && -n "$2" ]] || fail '--engine needs claude or codex'
-      engine_opt=$2; shift 2
-      is_engine "$engine_opt" || fail "invalid engine '$engine_opt'; use claude or codex"
-    fi
-    [[ $# -ge 1 ]] || fail "$action needs a name" ;;
-  clear|close) [[ $# -eq 1 ]] || fail "$action needs exactly one name" ;;
-  compact) [[ $# -ge 1 && $# -le 2 ]] || fail 'compact needs name and optional one-line instructions' ;;
-  send) [[ $# -ge 2 ]] || fail 'send needs name and message (or --file <path> or -)' ;;
-  read) [[ $# -ge 1 ]] || fail 'read needs a name' ;;
-  msg) ;;
-  wait) [[ $# -ge 1 ]] || fail 'wait needs a name' ;;
-  list) [[ $# -eq 0 ]] || fail 'list takes no arguments' ;;
-  *) usage >&2; exit 2 ;;
-esac
+}
 
-if [[ "$action" == open ]]; then
-  if [[ "${engine_opt:-claude}" == codex ]]; then
-    validate_codex_open_args "$@"
-  else
-    validate_claude_open_args "$@"
-  fi
-fi
-if [[ "$action" == resume && -n "$engine_opt" ]]; then
-  if [[ "$engine_opt" == codex ]]; then
-    validate_codex_open_args "$@"
-  else
-    validate_claude_open_args "$@"
-  fi
-fi
+preset_save_file() {
+  local content=$1 pdir tmp
+  pdir=$(dirname -- "$presets_file")
+  mkdir -p -- "$pdir"
+  chmod 700 "$pdir" 2>/dev/null || true
+  tmp="$presets_file.tmp.$$"
+  printf '%s\n' "$content" > "$tmp"
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$presets_file"
+}
+
+preset_cmd() {
+  local sub=${1:-list} pname= peng= data= updated= args_json='[]'
+  if (( $# > 0 )); then shift; fi
+  case "$sub" in
+    list)
+      (( $# == 0 )) || fail 'preset list takes no arguments'
+      data=$(preset_load_file)
+      jq -r 'to_entries | sort_by(.key) | .[] | "\(.key)\t\(.value.engine // "claude")\t\((.value.args // []) | join(" "))"' <<< "$data"
+      ;;
+    show)
+      (( $# == 1 )) || fail 'usage: merc preset show <name>'
+      pname=$1
+      is_valid_name "$pname" || fail 'invalid preset name'
+      data=$(preset_load_file)
+      jq -e --arg k "$pname" '.[$k] // error("not found")' <<< "$data" 2>/dev/null || fail "preset not found: $pname"
+      ;;
+    rm|delete)
+      (( $# == 1 )) || fail 'usage: merc preset rm <name>'
+      pname=$1
+      is_valid_name "$pname" || fail 'invalid preset name'
+      data=$(preset_load_file)
+      jq -e --arg k "$pname" 'has($k)' <<< "$data" >/dev/null 2>&1 || fail "preset not found: $pname"
+      updated=$(jq --arg k "$pname" 'del(.[$k])' <<< "$data")
+      preset_save_file "$updated"
+      printf 'Removed preset %s\n' "$pname"
+      ;;
+    set)
+      (( $# >= 1 )) || fail 'usage: merc preset set <name> --engine <claude|codex|gemini> [-- <args...>]'
+      pname=$1; shift
+      is_valid_name "$pname" || fail 'invalid preset name'
+      while (( $# > 0 )); do
+        case "$1" in
+          --engine)
+            [[ -z "$peng" ]] || fail 'duplicate --engine'
+            [[ $# -ge 2 && -n "$2" ]] || fail '--engine needs claude, codex or gemini'
+            peng=$2; shift 2
+            is_engine "$peng" || fail "invalid engine '$peng'; use claude, codex or gemini" ;;
+          --) shift; break ;;
+          *) fail "unknown preset set option: $1 (pass engine args after --)" ;;
+        esac
+      done
+      [[ -n "$peng" ]] || fail 'preset set requires --engine <claude|codex|gemini>'
+      if (( $# > 0 )); then
+        validate_engine_args "$peng" "$@"
+        args_json=$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')
+      fi
+      data=$(preset_load_file)
+      updated=$(jq --arg k "$pname" --arg e "$peng" --argjson a "$args_json" '.[$k] = {engine: $e, args: $a}' <<< "$data")
+      preset_save_file "$updated"
+      printf 'Saved preset %s (%s)\n' "$pname" "$peng"
+      ;;
+    *) fail 'usage: merc preset list | show <name> | set <name> --engine <eng> [-- <args...>] | rm <name>' ;;
+  esac
+}
 
 private_state_dir() {
   local path=$1
@@ -467,13 +754,6 @@ private_state_dir() {
   [[ -O "$path" ]] || fail 'state directory belongs to another user'
   chmod 700 "$path"
 }
-private_state_dir "$state_root"
-state=$state_root
-if [[ -n "$owner" ]]; then
-  private_state_dir "$state_root/owners"
-  state="$state_root/owners/owner-$owner.state"
-  private_state_dir "$state"
-fi
 
 msg_rows() {
   jq -Rsc 'split("\n")[:-1] | map(fromjson)' < "$board"
@@ -506,9 +786,9 @@ msg_append() (
 )
 
 msg() {
-  local op=${1:-} board="$state/messages.jsonl" from= to= recipient= reply= kind=post after=0 limit=20 timeout=600 notify=false
-  local spec worker base sent count=0 i file= body= draft id seq result events turn start
-  local -a workers bases
+  local op=${1:-} board="$state/messages.jsonl" from= to= recipient= reply= kind=post after=0 after_set=false limit=20 timeout=600 notify=false watch_all=false since_now=false
+  local spec worker base sent count=0 all_count=0 i j found file= body= draft id seq result events turn start rec_file w_name
+  local -a exp_names=() exp_bases=() all_names=() all_bases=()
   case "$op" in
     watch) timeout=3600 ;;
     post|ask|reply|inbox|log) ;;
@@ -518,6 +798,8 @@ msg() {
   while (( $# )); do
     case "$op:$1" in
       ask:--notify) notify=true; shift; continue ;;
+      watch:--all) watch_all=true; shift; continue ;;
+      watch:--since-now) since_now=true; shift; continue ;;
       *:--*) [[ $# -ge 2 && -n "$2" ]] || fail "$1 needs a value" ;;
       *) break ;;
     esac
@@ -527,19 +809,22 @@ msg() {
       reply:--to-msg) reply=$2 ;;
       post:--kind) kind=$2; [[ $kind =~ ^(post|info|done)$ ]] || fail 'invalid kind' ;;
       inbox:--for|watch:--for) recipient=$2 ;;
-      inbox:--after|watch:--after|ask:--timeout|watch:--timeout|log:--limit)
+      inbox:--after|watch:--after)
+        [[ $2 =~ ^[0-9]+$ ]] || fail "$1 needs a non-negative integer"
+        after=$((10#$2)); after_set=true ;;
+      ask:--timeout|watch:--timeout|log:--limit)
         [[ $2 =~ ^[0-9]+$ ]] || fail "$1 needs a non-negative integer"
         printf -v "${1#--}" '%d' "$((10#$2))" ;;
       watch:--worker)
         spec=$2; worker=${spec%%:*}
-        [[ ${#worker} -le 64 && $worker =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail 'invalid worker'
+        is_valid_name "$worker" || fail 'invalid worker'
         sent="$state/sent-$worker.seq"; turn="$state/turn-$worker.json"
         if [[ $spec == *:* ]]; then base=${spec#*:}
         elif [[ -s $sent ]]; then base=$(<"$sent")
         elif [[ -s $turn ]]; then base=$(jq -r .seq "$turn")
         else base=0; fi
         [[ $base =~ ^[0-9]+$ ]] || fail 'invalid worker sequence'
-        workers[count]=$turn; bases[count]=$base; count=$((count+1)) ;;
+        exp_names[count]=$worker; exp_bases[count]=$base; count=$((count+1)) ;;
       post:--file|ask:--file|reply:--file) file=$2; shift 2; break ;;
       *) fail "unknown msg $op option: $1" ;;
     esac
@@ -581,6 +866,19 @@ msg() {
       seq=$(jq -r .seq <<< "$result")
       if $notify; then osascript -e 'display notification "New question" with title "merc"' >/dev/null 2>&1 || true; fi ;;
   esac
+
+  if [[ $op == watch ]]; then
+    if [[ $since_now == true && $after_set == false && -s $board ]]; then
+      after=$(tail -n 1 "$board" | jq -r '.seq // 0' 2>/dev/null || printf '0')
+      [[ "$after" =~ ^[0-9]+$ ]] || after=0
+    fi
+    for ((i=0; i<count; i++)); do
+      all_names[all_count]=${exp_names[i]}
+      all_bases[all_count]=${exp_bases[i]}
+      all_count=$((all_count+1))
+    done
+  fi
+
   start=$(jq -n now)
   while true; do
     if [[ $op == ask ]]; then
@@ -591,10 +889,34 @@ msg() {
         if $op=="inbox" then .+{for:$to} else select(.messages|length>0)+{source:"bus"} end')
     fi
     if [[ -n $result ]]; then printf '%s\n' "$result"; return; fi
+
+    if [[ $op == watch && $watch_all == true ]]; then
+      shopt -s nullglob
+      for rec_file in "$state"/*.session; do
+        w_name=${rec_file##*/}; w_name=${w_name%.session}
+        found=false
+        for ((j=0; j<all_count; j++)); do
+          if [[ "${all_names[j]}" == "$w_name" ]]; then found=true; break; fi
+        done
+        if [[ "$found" == false ]]; then
+          sent="$state/sent-$w_name.seq"; turn="$state/turn-$w_name.json"
+          if [[ "$since_now" == true ]]; then
+            if [[ -s "$turn" ]]; then base=$(jq -r '.seq // 0' "$turn" 2>/dev/null || printf '0'); else base=0; fi
+          elif [[ -s "$sent" ]]; then base=$(<"$sent")
+          elif [[ -s "$turn" ]]; then base=$(jq -r '.seq // 0' "$turn" 2>/dev/null || printf '0')
+          else base=0; fi
+          [[ "$base" =~ ^[0-9]+$ ]] || base=0
+          all_names[all_count]=$w_name
+          all_bases[all_count]=$base
+          all_count=$((all_count+1))
+        fi
+      done
+    fi
+
     events=
-    for ((i=0; i<count; i++)); do
-      turn=${workers[i]}
-      if [[ -s $turn ]]; then events+=$(jq -c --arg base "${bases[i]}" 'select(.seq>($base|tonumber))' "$turn"); fi
+    for ((i=0; i<all_count; i++)); do
+      turn="$state/turn-${all_names[i]}.json"
+      if [[ -s "$turn" ]]; then events+=$(jq -c --arg base "${all_bases[i]}" 'select(.seq>($base|tonumber))' "$turn"); fi
     done
     if [[ -n $events ]]; then
       printf '%s' "$events" | jq -sc --arg owner "$owner" '{source:"merc",owner:$owner,events:.}'
@@ -608,7 +930,535 @@ msg() {
   done
 }
 
+collect_state_dirs() {
+  local all_owners=$1
+  state_dirs=()
+  state_labels=()
+  if [[ "$all_owners" == true ]]; then
+    if [[ -d "$state_root/owners" ]]; then
+      shopt -s nullglob
+      local d base label
+      for d in "$state_root/owners"/owner-*.state; do
+        [[ -d "$d" ]] || continue
+        base=${d##*/}
+        label=${base#owner-}; label=${label%.state}
+        state_dirs+=("$d")
+        state_labels+=("$label")
+      done
+    fi
+    if [[ -d "$state_root" ]]; then
+      local -a legacy=("$state_root"/*.session)
+      if (( ${#legacy[@]} > 0 )) || [[ -f "$state_root/messages.jsonl" ]]; then
+        state_dirs+=("$state_root")
+        state_labels+=("default")
+      fi
+    fi
+  else
+    if [[ -d "$state" ]]; then
+      state_dirs+=("$state")
+      state_labels+=("${owner:-default}")
+    fi
+  fi
+}
+
+format_duration() {
+  local ms=${1:-0}
+  [[ "$ms" =~ ^[0-9]+$ ]] || { printf '-'; return; }
+  if (( ms <= 0 )); then printf '-'; return; fi
+  if (( ms < 1000 )); then printf '%sms' "$ms"
+  elif (( ms < 60000 )); then awk -v m="$ms" 'BEGIN{printf "%.1fs", m/1000}'
+  else
+    local s=$((ms / 1000))
+    printf '%dm%ds' "$((s / 60))" "$((s % 60))"
+  fi
+}
+
+format_tokens() {
+  local n=${1:-0}
+  [[ "$n" =~ ^[0-9]+$ ]] || { printf '0'; return; }
+  if (( n >= 1000000 )); then awk -v v="$n" 'BEGIN{printf "%.1fM", v/1000000}'
+  elif (( n >= 1000 )); then awk -v v="$n" 'BEGIN{printf "%.1fK", v/1000}'
+  else printf '%d' "$n"; fi
+}
+
+render_log_lines() {
+  local eng=$1 lf=$2
+  [[ -s "$lf" ]] || return 0
+  if [[ "$eng" == codex ]]; then
+    jq -Rr '
+      (try fromjson catch null) as $e
+      | if $e == null then .
+        elif $e.type == "thread.started" then "[thread] \($e.thread_id // "")"
+        elif $e.type == "item.started" and $e.item.type == "command_execution" then "[cmd+] \($e.item.command // "")"
+        elif $e.type == "item.completed" and $e.item.type == "command_execution" then "[cmd=\($e.item.exit_code // "?")] \($e.item.command // "")"
+        elif $e.type == "item.completed" and $e.item.type == "agent_message" then "[msg] \($e.item.text // "")"
+        elif $e.type == "item.completed" and ($e.item.type // "") != "" then "[\($e.item.type)] \($e.item.text // $e.item.path // "")"
+        elif $e.type == "turn.completed" then "[usage] in=\($e.usage.input_tokens // 0) cached=\($e.usage.cached_input_tokens // 0) out=\($e.usage.output_tokens // 0)"
+        elif $e.type == "turn.failed" then "[error] \($e.error.message // "")"
+        elif $e.type == "error" then "[error] \($e.message // "")"
+        else empty
+        end
+    ' "$lf" 2>/dev/null || cat -- "$lf"
+  else
+    jq -Rr '
+      (try fromjson catch null) as $e
+      | if $e == null then .
+        elif $e.type == "init" then "[init] session=\($e.session_id // $e.sessionId // "") model=\($e.model // "")"
+        elif $e.type == "tool_use" then "[tool+] \($e.tool_name // $e.name // "")"
+        elif $e.type == "tool_result" then "[tool=] \($e.tool_name // $e.name // "") \($e.status // "")"
+        elif $e.type == "message" and ($e.role == "assistant" or $e.role == "model") then "[msg] \(if ($e.content|type)=="string" then $e.content else "" end)"
+        elif $e.type == "result" then "[result] in=\(($e.stats // $e.usage // {}).input_tokens // ($e.stats // $e.usage // {}).prompt_tokens // 0) out=\(($e.stats // $e.usage // {}).output_tokens // ($e.stats // $e.usage // {}).candidates_tokens // 0)"
+        elif $e.type == "error" then "[error] \($e.message // $e.error // "")"
+        else empty
+        end
+    ' "$lf" 2>/dev/null || cat -- "$lf"
+  fi
+}
+
+render_top_snapshot() {
+  local all_owners=$1
+  local -a state_dirs=() state_labels=()
+  collect_state_dirs "$all_owners"
+  local running_c=0 open_c=0 exited_c=0 pending_c=0
+  local rows_out= asks_out= recent_out= latest_ask_id= latest_ask_from= latest_ask_dir=
+  local idx sdir slabel rec name status tf t_seq t_rc t_dur t_sum br dirty git_col bpath
+  read_panes
+  for ((idx=0; idx<${#state_dirs[@]}; idx++)); do
+    sdir=${state_dirs[idx]}
+    slabel=${state_labels[idx]}
+    shopt -s nullglob
+    for rec in "$sdir"/*.session; do
+      read_record "$rec"
+      name=${rec##*/}; name=${name%.session}
+      if is_detached_engine "$engine"; then
+        local pf="$sdir/${engine}-pid-$name" pid=
+        status=open
+        if [[ -f "$pf" ]]; then
+          IFS= read -r pid < "$pf" || true
+          if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then status=running; fi
+        fi
+      else
+        session_status
+      fi
+      case "$status" in
+        running) running_c=$((running_c + 1)) ;;
+        open) open_c=$((open_c + 1)) ;;
+        exited) exited_c=$((exited_c + 1)) ;;
+      esac
+      tf="$sdir/turn-$name.json"
+      t_seq=0; t_rc='-'; t_dur='-'; t_sum='-'
+      if [[ -f "$tf" ]]; then
+        t_seq=$(jq -r '.seq // 0' "$tf" 2>/dev/null || printf '0')
+        t_rc=$(jq -r 'if has("exit_code") then (.exit_code | tostring) else "-" end' "$tf" 2>/dev/null || printf '-')
+        t_dur=$(format_duration "$(jq -r '.duration_ms // 0' "$tf" 2>/dev/null || printf '0')")
+        t_sum=$(jq -r '(.last_assistant_message // "") | gsub("[\r\n\t]+"; " ") | .[0:60]' "$tf" 2>/dev/null || printf '-')
+      fi
+      git_col='-'
+      if [[ -d "$dir" ]]; then
+        br=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+        if [[ -n "$br" ]]; then
+          dirty=$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+          if (( dirty > 0 )); then git_col="${br}*${dirty}"; else git_col="$br"; fi
+        fi
+      fi
+      if [[ "$all_owners" == true ]]; then
+        rows_out+="$(printf '%-14s %-16s %-7s %-8s %-4s %-4s %-7s %-18s %s\n' "$slabel" "$name" "$engine" "$status" "$t_seq" "$t_rc" "$t_dur" "$git_col" "$t_sum")"$'\n'
+      else
+        rows_out+="$(printf '%-18s %-7s %-8s %-4s %-4s %-7s %-18s %s\n' "$name" "$engine" "$status" "$t_seq" "$t_rc" "$t_dur" "$git_col" "$t_sum")"$'\n'
+      fi
+    done
+
+    bpath="$sdir/messages.jsonl"
+    if [[ -s "$bpath" ]]; then
+      local asks_json p_count p_lines r_lines
+      asks_json=$(jq -Rsc '
+        split("\n")[:-1] | map(fromjson) as $all
+        | ($all | map(select(.reply_to != null) | .reply_to)) as $replied
+        | $all | map(select(.kind == "ask" and (.id as $id | ($replied | index($id) | not))))
+      ' < "$bpath" 2>/dev/null || printf '[]')
+      p_count=$(jq -r 'length' <<< "$asks_json")
+      if (( p_count > 0 )); then
+        pending_c=$((pending_c + p_count))
+        p_lines=$(jq -r --arg o "$slabel" '.[] | "  [\(.seq)] \($o) \(.id) \(.from) -> \(.to): \((.body // "") | gsub("[\r\n]+"; " ") | .[0:80])"' <<< "$asks_json")
+        asks_out+="$p_lines"$'\n'
+        latest_ask_id=$(jq -r '.[-1].id' <<< "$asks_json")
+        latest_ask_from=$(jq -r '.[-1].from' <<< "$asks_json")
+        latest_ask_dir=$sdir
+      fi
+      r_lines=$(jq -Rsc --arg o "$slabel" '
+        split("\n")[:-1] | map(fromjson) | .[([length-5,0]|max):]
+        | .[] | "  [\(.seq)] \($o) \(.kind) \(.from) -> \(.to): \((.body // "") | gsub("[\r\n]+"; " ") | .[0:80])"
+      ' < "$bpath" 2>/dev/null || true)
+      if [[ -n "$r_lines" ]]; then recent_out+="$r_lines"$'\n'; fi
+    fi
+  done
+
+  latest_ask_meta_id=$latest_ask_id
+  latest_ask_meta_from=$latest_ask_from
+  latest_ask_meta_dir=$latest_ask_dir
+
+  local owner_disp=${owner:-default}
+  [[ "$all_owners" == true ]] && owner_disp=all
+  printf 'merc top | owner=%s | %s | running=%d open=%d exited=%d | pending_asks=%d\n\n' \
+    "$owner_disp" "$(/bin/date +%H:%M:%S)" "$running_c" "$open_c" "$exited_c" "$pending_c"
+  if [[ "$all_owners" == true ]]; then
+    printf '%-14s %-16s %-7s %-8s %-4s %-4s %-7s %-18s %s\n' OWNER NAME ENGINE STATE TURN EXIT DUR GIT SUMMARY
+  else
+    printf '%-18s %-7s %-8s %-4s %-4s %-7s %-18s %s\n' NAME ENGINE STATE TURN EXIT DUR GIT SUMMARY
+  fi
+  if [[ -n "$rows_out" ]]; then printf '%s' "$rows_out"; else printf '  (no workers)\n'; fi
+  printf '\nPending Asks:\n'
+  if [[ -n "$asks_out" ]]; then printf '%s' "$asks_out"; else printf '  (none)\n'; fi
+  printf '\nRecent Messages:\n'
+  if [[ -n "$recent_out" ]]; then printf '%s' "$recent_out"; else printf '  (none)\n'; fi
+}
+
+stats_cmd() {
+  local want_json=false all_owners=false
+  while (( $# > 0 )); do
+    case "$1" in
+      --json) want_json=true; shift ;;
+      --all-owners) all_owners=true; shift ;;
+      *) fail "unknown stats option: $1" ;;
+    esac
+  done
+  local -a state_dirs=() state_labels=()
+  collect_state_dirs "$all_owners"
+  local idx sdir slabel name eng items_file rec hf tf row_json out_json
+  items_file=$(mktemp "${TMPDIR:-/tmp}/merc-stats.XXXXXX")
+  trap 'rm -f -- "$items_file"' RETURN
+  for ((idx=0; idx<${#state_dirs[@]}; idx++)); do
+    sdir=${state_dirs[idx]}
+    slabel=${state_labels[idx]}
+    shopt -s nullglob
+    local -a seen=()
+    for hf in "$sdir"/turns-*.jsonl; do
+      name=${hf##*/}; name=${name#turns-}; name=${name%.jsonl}
+      seen+=("$name")
+      eng=claude
+      if [[ -f "$sdir/$name.session" ]]; then
+        read_record "$sdir/$name.session"
+        eng=$engine
+      fi
+      row_json=$(jq -Rsc --arg owner "$slabel" --arg name "$name" --arg eng "$eng" '
+        split("\n")[:-1] | map(try fromjson catch empty)
+        | {
+            owner: $owner,
+            name: $name,
+            engine: (.[0].engine // $eng),
+            turns: length,
+            errors: (map(select((.exit_code // 0) != 0)) | length),
+            retries: (map(.retries // 0) | add // 0),
+            input_tokens: (map(.usage.input_tokens // 0) | add // 0),
+            cached_tokens: (map(.usage.cached_tokens // 0) | add // 0),
+            output_tokens: (map(.usage.output_tokens // 0) | add // 0),
+            duration_ms: (map(.duration_ms // 0) | add // 0)
+          }
+      ' < "$hf" 2>/dev/null || true)
+      [[ -n "$row_json" ]] && printf '%s\n' "$row_json" >> "$items_file"
+    done
+    for tf in "$sdir"/turn-*.json; do
+      name=${tf##*/}; name=${name#turn-}; name=${name%.json}
+      local already=false s_item
+      for s_item in "${seen[@]+"${seen[@]}"}"; do
+        [[ "$s_item" == "$name" ]] && { already=true; break; }
+      done
+      [[ "$already" == false ]] || continue
+      eng=claude
+      if [[ -f "$sdir/$name.session" ]]; then
+        read_record "$sdir/$name.session"
+        eng=$engine
+      fi
+      row_json=$(jq -c --arg owner "$slabel" --arg name "$name" --arg eng "$eng" '
+        {
+          owner: $owner,
+          name: $name,
+          engine: (.engine // $eng),
+          turns: (.seq // 1),
+          errors: (if (.exit_code // 0) != 0 then 1 else 0 end),
+          retries: (.retries // 0),
+          input_tokens: (.usage.input_tokens // 0),
+          cached_tokens: (.usage.cached_tokens // 0),
+          output_tokens: (.usage.output_tokens // 0),
+          duration_ms: (.duration_ms // 0)
+        }
+      ' < "$tf" 2>/dev/null || true)
+      [[ -n "$row_json" ]] && printf '%s\n' "$row_json" >> "$items_file"
+    done
+  done
+
+  local owner_disp=${owner:-default}
+  [[ "$all_owners" == true ]] && owner_disp=all
+  out_json=$(jq -Rsc --arg owner "$owner_disp" '
+    split("\n")[:-1] | map(fromjson) | sort_by(.owner, .name) as $w
+    | {
+        owner: $owner,
+        totals: {
+          turns: ($w | map(.turns) | add // 0),
+          errors: ($w | map(.errors) | add // 0),
+          retries: ($w | map(.retries) | add // 0),
+          input_tokens: ($w | map(.input_tokens) | add // 0),
+          cached_tokens: ($w | map(.cached_tokens) | add // 0),
+          output_tokens: ($w | map(.output_tokens) | add // 0),
+          duration_ms: ($w | map(.duration_ms) | add // 0)
+        },
+        workers: $w
+      }
+  ' < "$items_file")
+  if [[ "$want_json" == true ]]; then
+    printf '%s\n' "$out_json"
+    return
+  fi
+  printf '%-18s %-7s %5s %4s %5s %8s %8s %8s %8s\n' NAME ENGINE TURNS ERR RETRY INPUT CACHED OUTPUT DURATION
+  jq -r '.workers[] | "\(.name)\t\(.engine)\t\(.turns)\t\(.errors)\t\(.retries)\t\(.input_tokens)\t\(.cached_tokens)\t\(.output_tokens)\t\(.duration_ms)"' <<< "$out_json" |
+    while IFS=$'\t' read -r wn we wt werr wret win wc wout wdur; do
+      printf '%-18s %-7s %5s %4s %5s %8s %8s %8s %8s\n' \
+        "$wn" "$we" "$wt" "$werr" "$wret" "$(format_tokens "$win")" "$(format_tokens "$wc")" "$(format_tokens "$wout")" "$(format_duration "$wdur")"
+    done
+  local tt te tr ti tc to td
+  IFS=$'\t' read -r tt te tr ti tc to td < <(jq -r '.totals | "\(.turns)\t\(.errors)\t\(.retries)\t\(.input_tokens)\t\(.cached_tokens)\t\(.output_tokens)\t\(.duration_ms)"' <<< "$out_json")
+  printf '%-18s %-7s %5s %4s %5s %8s %8s %8s %8s\n' \
+    TOTAL - "$tt" "$te" "$tr" "$(format_tokens "$ti")" "$(format_tokens "$tc")" "$(format_tokens "$to")" "$(format_duration "$td")"
+}
+
+owner=
+controller=
+engine_opt=
+preset_opt=
+while [[ $# -gt 0 && ( "$1" == --owner || "$1" == --controller || "$1" == --engine || "$1" == --preset ) ]]; do
+  if [[ "$1" == --engine ]]; then
+    [[ -z "$engine_opt" ]] || fail 'duplicate --engine'
+    [[ $# -ge 2 && -n "$2" ]] || fail '--engine needs claude, codex or gemini'
+    engine_opt=$2; shift 2
+    is_engine "$engine_opt" || fail "invalid engine '$engine_opt'; use claude, codex or gemini"
+    continue
+  fi
+  if [[ "$1" == --preset ]]; then
+    [[ -z "$preset_opt" ]] || fail 'duplicate --preset'
+    [[ $# -ge 2 && -n "$2" ]] || fail '--preset needs a preset name'
+    preset_opt=$2; shift 2
+    is_valid_name "$preset_opt" || fail 'invalid preset name'
+    continue
+  fi
+  if [[ "$1" == --controller ]]; then
+    [[ -z "$controller" ]] || fail 'duplicate --controller'
+    [[ $# -ge 2 && -n "$2" ]] || fail '--controller needs the controlling session name'
+    controller=$2; shift 2
+    [[ ${#controller} -le 64 ]] && ! has_controls "$controller" || fail 'invalid controller name; use one line of at most 64 characters'
+    continue
+  fi
+  [[ -z "$owner" ]] || fail 'duplicate --owner'
+  [[ $# -ge 2 ]] || fail '--owner needs a controller ID'
+  owner=$2; shift 2
+  is_valid_name "$owner" || fail 'invalid owner ID; use 1-64 ASCII letters/digits/dots/underscores/hyphens, starting alphanumeric'
+  owner=$(printf '%s' "$owner" | /usr/bin/tr 'A-Z' 'a-z')
+done
+[[ $# -gt 0 ]] || { usage; exit 2; }
+action=$1; shift
+
+case "$action" in
+  help|-h|--help) usage; exit 0 ;;
+  version)
+    [[ $# -eq 0 ]] || fail 'version takes no arguments'
+    printf '%s\n' "$VERSION"
+    exit 0 ;;
+  skill)
+    [[ ${1:-} == install && $# -le 2 ]] || fail 'usage: merc skill install [directory]'
+    dest=${2:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc}
+    target="$dest/SKILL.md"
+    if [[ -s "$target" || -L "$target" ]]; then
+      printf 'Kept existing %s\n' "$target"
+    else
+      mkdir -p -- "$dest"
+      cp "$(dirname "$0")/skills/merc/SKILL.md" "$target"
+      printf 'Installed %s\n' "$target"
+    fi
+    exit 0 ;;
+  preset)
+    preset_cmd "$@"
+    exit 0 ;;
+  open|resume|close|clear|compact|send|read|wait|tail|stop|msg|list|top|stats) ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+launch_name=
+explicit_uuid=
+explicit_dir=
+pos_dir=
+worktree_branch=
+cleanup_worktree=false
+declare -a engine_extra_args=()
+declare -a preset_args=()
+
+if [[ "$action" == open || "$action" == resume ]]; then
+  declare -a pos=()
+  saw_sep=false
+  while (( $# > 0 )); do
+    case "$1" in
+      --) saw_sep=true; shift; break ;;
+      --engine)
+        [[ -z "$engine_opt" ]] || fail 'duplicate --engine'
+        [[ $# -ge 2 && -n "$2" ]] || fail '--engine needs claude, codex or gemini'
+        engine_opt=$2; shift 2
+        is_engine "$engine_opt" || fail "invalid engine '$engine_opt'; use claude, codex or gemini" ;;
+      --controller)
+        [[ -z "$controller" ]] || fail 'duplicate --controller'
+        [[ $# -ge 2 && -n "$2" ]] || fail '--controller needs the controlling session name'
+        controller=$2; shift 2
+        [[ ${#controller} -le 64 ]] && ! has_controls "$controller" || fail 'invalid controller name; use one line of at most 64 characters' ;;
+      --dir)
+        [[ -z "$explicit_dir" ]] || fail 'duplicate --dir'
+        [[ $# -ge 2 && -n "$2" ]] || fail '--dir needs a directory path'
+        explicit_dir=$2; shift 2 ;;
+      --preset)
+        [[ -z "$preset_opt" ]] || fail 'duplicate --preset'
+        [[ $# -ge 2 && -n "$2" ]] || fail '--preset needs a preset name'
+        preset_opt=$2; shift 2
+        is_valid_name "$preset_opt" || fail 'invalid preset name' ;;
+      --worktree)
+        [[ "$action" == open ]] || fail '--worktree is only supported on open'
+        [[ -z "$worktree_branch" ]] || fail 'duplicate --worktree'
+        [[ $# -ge 2 && -n "$2" ]] || fail '--worktree needs a branch name'
+        worktree_branch=$2; shift 2 ;;
+      -?*)
+        fail "unknown option '$1' before --; pass engine arguments after --" ;;
+      *)
+        pos+=("$1"); shift ;;
+    esac
+  done
+  if [[ "$saw_sep" == true && $# -gt 0 ]]; then
+    engine_extra_args=("$@")
+  fi
+  (( ${#pos[@]} >= 1 )) || fail "$action needs a name"
+  launch_name=${pos[0]}
+  is_valid_name "$launch_name" || fail 'invalid session name; see help'
+  if [[ "$action" == resume ]]; then
+    if (( ${#pos[@]} == 1 )); then
+      :
+    elif (( ${#pos[@]} == 2 )); then
+      if is_uuid "${pos[1]}"; then explicit_uuid=${pos[1]}; else pos_dir=${pos[1]}; fi
+    elif (( ${#pos[@]} == 3 )); then
+      is_uuid "${pos[1]}" || fail 'extra arguments must follow --'
+      explicit_uuid=${pos[1]}
+      pos_dir=${pos[2]}
+    else
+      fail 'extra arguments must follow --'
+    fi
+  else
+    if (( ${#pos[@]} == 2 )); then
+      pos_dir=${pos[1]}
+    elif (( ${#pos[@]} > 2 )); then
+      fail 'extra arguments must follow --'
+    fi
+  fi
+  if [[ -n "$explicit_dir" && -n "$pos_dir" ]]; then
+    fail 'cannot specify both --dir and positional directory'
+  fi
+  [[ -n "$pos_dir" ]] && explicit_dir=$pos_dir
+
+  if [[ -n "$preset_opt" ]]; then
+    pdata=$(preset_load_file)
+    pentry=$(jq -e --arg k "$preset_opt" '.[$k] // empty' <<< "$pdata" 2>/dev/null || true)
+    [[ -n "$pentry" ]] || fail "preset not found: $preset_opt"
+    p_eng=$(jq -r '.engine // "claude"' <<< "$pentry")
+    is_engine "$p_eng" || fail "preset '$preset_opt' has invalid engine '$p_eng'"
+    if [[ -n "$engine_opt" && "$engine_opt" != "$p_eng" ]]; then
+      fail "preset '$preset_opt' uses engine '$p_eng', not '$engine_opt'"
+    fi
+    engine_opt=$p_eng
+    while IFS= read -r -d '' parg; do
+      preset_args+=("$(expand_tilde_arg "$parg")")
+    done < <(jq -j '(.args // [])[] + "\u0000"' <<< "$pentry" 2>/dev/null || true)
+  fi
+
+  combined_args=("${preset_args[@]+"${preset_args[@]}"}" "${engine_extra_args[@]+"${engine_extra_args[@]}"}")
+  if [[ "$action" == open ]]; then
+    validate_engine_args "${engine_opt:-claude}" "${combined_args[@]+"${combined_args[@]}"}"
+  elif [[ -n "$engine_opt" ]]; then
+    validate_engine_args "$engine_opt" "${combined_args[@]+"${combined_args[@]}"}"
+  fi
+elif [[ "$action" == close ]]; then
+  while (( $# > 0 )); do
+    case "$1" in
+      --cleanup-worktree) cleanup_worktree=true; shift ;;
+      -?*) fail "unknown close option: $1" ;;
+      *)
+        [[ -z "$launch_name" ]] || fail 'close takes exactly one name'
+        launch_name=$1; shift ;;
+    esac
+  done
+  [[ -n "$launch_name" ]] || fail 'close needs a name'
+  is_valid_name "$launch_name" || fail 'invalid session name; see help'
+elif [[ "$action" == clear || "$action" == stop ]]; then
+  [[ $# -eq 1 ]] || fail "$action needs exactly one name"
+elif [[ "$action" == compact ]]; then
+  [[ $# -ge 1 && $# -le 2 ]] || fail 'compact needs name and optional one-line instructions'
+elif [[ "$action" == send ]]; then
+  [[ $# -ge 2 ]] || fail 'send needs name and message (or --file <path> or -)'
+elif [[ "$action" == read || "$action" == wait || "$action" == tail ]]; then
+  [[ $# -ge 1 ]] || fail "$action needs a name"
+elif [[ "$action" == list ]]; then
+  [[ $# -eq 0 ]] || fail 'list takes no arguments'
+fi
+
+state=$state_root
+if [[ -n "$owner" ]]; then
+  state="$state_root/owners/owner-$owner.state"
+fi
+
+if [[ "$action" == top ]]; then
+  top_once=false
+  top_interval=2
+  top_all=false
+  while (( $# > 0 )); do
+    case "$1" in
+      --once) top_once=true; shift ;;
+      --all-owners) top_all=true; shift ;;
+      --interval)
+        [[ $# -ge 2 && "$2" =~ ^[0-9]+$ && "$2" -gt 0 ]] || fail '--interval needs a positive integer'
+        top_interval=$2; shift 2 ;;
+      *) fail "unknown top option: $1" ;;
+    esac
+  done
+  latest_ask_meta_id=; latest_ask_meta_from=; latest_ask_meta_dir=
+  if [[ "$top_once" == true || ! -t 1 ]]; then
+    render_top_snapshot "$top_all"
+    exit 0
+  fi
+  while true; do
+    printf '\033[H\033[2J'
+    render_top_snapshot "$top_all"
+    printf '\n[q] quit  [r] refresh  [a] reply latest pending ask\n'
+    key=
+    IFS= read -rsn1 -t "$top_interval" key || true
+    case "$key" in
+      q|Q) exit 0 ;;
+      a|A)
+        if [[ -n "$latest_ask_meta_id" && -n "$latest_ask_meta_dir" ]]; then
+          printf '\n'
+          reply_text=
+          IFS= read -rp "Reply to $latest_ask_meta_id ($latest_ask_meta_from): " reply_text || true
+          if [[ -n "$reply_text" ]]; then
+            state="$latest_ask_meta_dir" msg reply --from "${controller:-lead}" --to-msg "$latest_ask_meta_id" "$reply_text" || true
+          fi
+        fi ;;
+    esac
+  done
+fi
+
+if [[ "$action" == stats ]]; then
+  stats_cmd "$@"
+  exit 0
+fi
+
+private_state_dir "$state_root"
+if [[ -n "$owner" ]]; then
+  private_state_dir "$state_root/owners"
+  private_state_dir "$state"
+fi
+
 if [[ $action == msg ]]; then msg "$@"; exit 0; fi
+
 lock="$state/.lock"
 mkdir "$lock" 2>/dev/null || fail 'another merc command is active (or its lock needs inspection)'
 trap 'rmdir "$lock" 2>/dev/null || true' EXIT
@@ -624,8 +1474,8 @@ if [[ "$action" == list ]]; then
   for record in "${records[@]}"; do
     read_record "$record"
     name=${record##*/}; name=${name%.session}
-    if [[ "$engine" == codex ]]; then
-      if codex_pid_alive "$name"; then status=running; else status=open; fi
+    if is_detached_engine "$engine"; then
+      if detached_pid_alive "$engine" "$name"; then status=running; else status=open; fi
     else
       session_status
     fi
@@ -634,10 +1484,16 @@ if [[ "$action" == list ]]; then
   exit 0
 fi
 
-name=$1; shift
-[[ ${#name} -le 64 && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail 'invalid session name; see help'
+if [[ "$action" == open || "$action" == resume || "$action" == close ]]; then
+  name=$launch_name
+else
+  name=$1; shift
+  is_valid_name "$name" || fail 'invalid session name; see help'
+fi
 record="$state/$name.session"
 [[ ! -L "$record" ]] || fail 'state record must not be a symlink'
+wt_file="$state/worktree-$name.json"
+
 if [[ "$action" == open || "$action" == resume ]]; then
   recorded_dir=; recorded_uuid=; recorded_engine=
   if [[ -e "$record" ]]; then
@@ -646,9 +1502,9 @@ if [[ "$action" == open || "$action" == resume ]]; then
     if [[ -n "$engine_opt" && "$engine_opt" != "$recorded_engine" ]]; then
       fail "name '$name' uses engine '$recorded_engine', not '$engine_opt'"
     fi
-    if [[ "$recorded_engine" == codex ]]; then
-      if codex_pid_alive "$name"; then
-        fail "name '$name' is currently running a codex turn; wait or close before reusing it"
+    if is_detached_engine "$recorded_engine"; then
+      if detached_pid_alive "$recorded_engine" "$name"; then
+        fail "name '$name' is currently running a $recorded_engine turn; wait, stop or close before reusing it"
       fi
       [[ "$action" == resume ]] || fail "'$name' has a stale record at $record; resume it, or inspect/remove that record before reusing the name"
     else
@@ -660,65 +1516,86 @@ if [[ "$action" == open || "$action" == resume ]]; then
   fi
   target_engine=${engine_opt:-${recorded_engine:-claude}}
   if [[ "$action" == resume && -z "$engine_opt" ]]; then
-    if [[ "$target_engine" == codex ]]; then
-      validate_codex_open_args "$name" "$@"
-    else
-      validate_claude_open_args "$name" "$@"
-    fi
+    validate_engine_args "$target_engine" "${combined_args[@]+"${combined_args[@]}"}"
   fi
+
   uuid=
-  if [[ "$target_engine" == codex ]]; then
-    if [[ "$action" == resume ]]; then
-      if [[ $# -gt 0 ]] && is_uuid "$1"; then uuid=$1; shift; else uuid=$recorded_uuid; fi
-      [[ -n "$uuid" && "$uuid" != - ]] || fail "no Codex thread recorded for '$name'; pass the thread UUID to adopt one"
-      is_uuid "$uuid" || fail 'invalid recorded Codex thread ID'
-      uuid=$(printf '%s' "$uuid" | /usr/bin/tr 'A-F' 'a-f')
+  if [[ "$action" == resume ]]; then
+    if [[ -n "$explicit_uuid" ]]; then uuid=$explicit_uuid; else uuid=$recorded_uuid; fi
+    if is_detached_engine "$target_engine"; then
+      [[ -n "$uuid" && "$uuid" != - ]] || fail "no $target_engine session recorded for '$name'; pass the session UUID to adopt one"
+      is_uuid "$uuid" || fail "invalid recorded $target_engine session ID"
     else
-      uuid='-'
+      [[ -n "$uuid" ]] || fail "no Claude session recorded for '$name'; pass the session UUID to adopt one"
+      is_uuid "$uuid" || fail 'invalid recorded Claude session ID'
     fi
-    dir=${recorded_dir:-$default_dir}
-    if [[ $# -gt 0 && "$1" != -- ]]; then dir=$1; shift; fi
-    if [[ $# -gt 0 ]]; then
-      [[ "$1" == -- ]] || fail 'extra Codex arguments must follow --'
-      shift
+    uuid=$(printf '%s' "$uuid" | /usr/bin/tr 'A-F' 'a-f')
+  elif is_detached_engine "$target_engine"; then
+    uuid='-'
+  else
+    uuid=$(/usr/bin/uuidgen) || fail 'cannot generate a session ID'
+    uuid=$(printf '%s' "$uuid" | /usr/bin/tr 'A-F' 'a-f')
+  fi
+
+  dir=${explicit_dir:-${recorded_dir:-$default_dir}}
+  ! has_controls "$dir" || fail 'directory must not contain control characters'
+  [[ -d "$dir" ]] || fail "directory does not exist: $dir"
+  dir=$(cd -- "$dir" && pwd -P)
+
+  created_wt=false
+  created_wt_repo=
+  created_wt_path=
+  rollback_wt() {
+    if [[ "$created_wt" == true ]]; then
+      git -C "$created_wt_repo" worktree remove --force "$created_wt_path" >/dev/null 2>&1 || true
+      rm -f -- "$wt_file"
+      created_wt=false
     fi
-    ! has_controls "$dir" || fail 'directory must not contain control characters'
-    [[ -d "$dir" ]] || fail "directory does not exist: $dir"
-    dir=$(cd -- "$dir" && pwd -P)
-    launcher=$(command -v codex) || fail 'codex is not on PATH'
-    [[ -x "$launcher" && "$launcher" == /* ]] || fail 'codex must resolve to an executable absolute path'
-    args_file="$state/codex-args-$name.json"
-    if (( $# > 0 )); then
-      printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]' > "$args_file.tmp.$$"
+  }
+  if [[ -n "$worktree_branch" ]]; then
+    git check-ref-format --branch "$worktree_branch" >/dev/null 2>&1 || fail "invalid git branch name: $worktree_branch"
+    repo_root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || fail "directory is not inside a git repository: $dir"
+    wt_root="${MERC_WORKTREE_ROOT:-$state/worktrees}"
+    mkdir -p -- "$wt_root"
+    wt_path="$wt_root/$name"
+    [[ ! -e "$wt_path" ]] || fail "worktree path already exists: $wt_path"
+    if git -C "$repo_root" show-ref --verify --quiet "refs/heads/$worktree_branch"; then
+      git -C "$repo_root" worktree add "$wt_path" "$worktree_branch" >/dev/null
+    else
+      git -C "$repo_root" worktree add -b "$worktree_branch" "$wt_path" >/dev/null
+    fi
+    created_wt=true
+    created_wt_repo=$repo_root
+    created_wt_path=$wt_path
+    trap 'rollback_wt; rmdir "$lock" 2>/dev/null || true' EXIT
+    jq -cn --arg repo "$repo_root" --arg path "$wt_path" --arg branch "$worktree_branch" \
+      '{repo: $repo, path: $path, branch: $branch}' > "$wt_file"
+    dir=$(cd -- "$wt_path" && pwd -P)
+  fi
+
+  if is_detached_engine "$target_engine"; then
+    launcher=$(command -v "$target_engine") || fail "$target_engine is not on PATH"
+    [[ -x "$launcher" && "$launcher" == /* ]] || fail "$target_engine must resolve to an executable absolute path"
+    args_file="$state/${target_engine}-args-$name.json"
+    if (( ${#combined_args[@]} > 0 )); then
+      printf '%s\0' "${combined_args[@]}" | jq -Rsc 'split("\u0000")[:-1]' > "$args_file.tmp.$$"
     else
       printf '[]\n' > "$args_file.tmp.$$"
     fi
     mv -f -- "$args_file.tmp.$$" "$args_file"
     if [[ -n "$controller" ]]; then
-      write_controller_prompt "$name" codex
+      write_controller_prompt "$name" "$target_engine"
     fi
     launch_id=$(/usr/bin/uuidgen)
-    printf '%s\n%s\n%s\n%s\n%s\n' "codex" "$dir" "$uuid" "$launch_id" "codex" > "$record"
+    printf '%s\n%s\n%s\n%s\n%s\n' "$target_engine" "$dir" "$uuid" "$launch_id" "$target_engine" > "$record"
+    created_wt=false
+    trap 'rmdir "$lock" 2>/dev/null || true' EXIT
     [[ "$action" == open ]] && verb=Opened || verb=Resumed
-    printf '%s %s\t%s\t%s\t%s\tcodex\n' "$verb" "$name" "codex" "$uuid" "$dir"
+    printf '%s %s\t%s\t%s\t%s\t%s\n' "$verb" "$name" "$target_engine" "$uuid" "$dir" "$target_engine"
     exit 0
   fi
 
-  if [[ "$action" == resume ]]; then
-    if [[ $# -gt 0 ]] && is_uuid "$1"; then uuid=$1; shift; else uuid=$recorded_uuid; fi
-    [[ -n "$uuid" ]] || fail "no Claude session recorded for '$name'; pass the session UUID to adopt one"
-    is_uuid "$uuid" || fail 'invalid recorded Claude session ID'
-  else
-    uuid=$(/usr/bin/uuidgen) || fail 'cannot generate a session ID'
-  fi
-  uuid=$(printf '%s' "$uuid" | /usr/bin/tr 'A-F' 'a-f')
-  dir=${recorded_dir:-$default_dir}
-  if [[ $# -gt 0 && "$1" != -- ]]; then dir=$1; shift; fi
-  if [[ $# -gt 0 ]]; then
-    [[ "$1" == -- ]] || fail 'extra Claude arguments must follow --'
-    shift
-  fi
-  claude_args=("$@")
+  claude_args=("${combined_args[@]+"${combined_args[@]}"}")
   has_effort=false
   has_autocompact=false
   for arg in "${claude_args[@]+"${claude_args[@]}"}"; do
@@ -735,11 +1612,7 @@ if [[ "$action" == open || "$action" == resume ]]; then
     claude_args+=(--append-system-prompt-file "$prompt_file")
     [[ "$action" == open ]] || claude_args+=(--system-prompt-snapshot off)
   fi
-  ! has_controls "$dir" || fail 'directory must not contain control characters'
-  [[ -d "$dir" ]] || fail "directory does not exist: $dir"
-  dir=$(cd -- "$dir" && pwd -P)
   if [[ "$action" == resume ]]; then
-    # Claude keys transcripts by working directory; resuming elsewhere finds nothing.
     project=$(printf '%s' "$dir" | /usr/bin/sed 's/[^A-Za-z0-9]/-/g')
     transcript="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project/$uuid.jsonl"
     [[ -f "$transcript" ]] || fail "no transcript for session $uuid under $dir; check the UUID and directory"
@@ -773,6 +1646,8 @@ if [[ "$action" == open || "$action" == resume ]]; then
   done
   sid=$(pool_tmux "${launch_args[@]}" \; set-window-option remain-on-exit on)
   printf '%s\n%s\n%s\n%s\n' "$sid" "$dir" "$uuid" "$launch_id" > "$record"
+  created_wt=false
+  trap 'rmdir "$lock" 2>/dev/null || true' EXIT
   [[ "$action" == open ]] && verb=Opened || verb=Resumed
   printf '%s %s\t%s\t%s\t%s\n' "$verb" "$name" "$sid" "$uuid" "$dir"
   exit 0
@@ -782,6 +1657,7 @@ fi
 read_record "$record"
 turn_file="$state/turn-$name.json"
 sent_seq_file="$state/sent-$name.seq"
+hist_file="$state/turns-$name.jsonl"
 
 if [[ "$action" == read ]]; then
   want_pane=false
@@ -794,9 +1670,9 @@ if [[ "$action" == read ]]; then
     esac
   done
   if [[ "$want_pane" == true ]]; then
-    if [[ "$engine" == codex ]]; then
-      if [[ -s "$state/codex-log-$name.jsonl" ]]; then tail -n 100 -- "$state/codex-log-$name.jsonl"; fi
-      if [[ -s "$state/codex-err-$name.log" ]]; then tail -n 40 -- "$state/codex-err-$name.log"; fi
+    if is_detached_engine "$engine"; then
+      if [[ -s "$state/${engine}-log-$name.jsonl" ]]; then tail -n 100 -- "$state/${engine}-log-$name.jsonl"; fi
+      if [[ -s "$state/${engine}-err-$name.log" ]]; then tail -n 40 -- "$state/${engine}-err-$name.log"; fi
       exit 0
     fi
     read_panes
@@ -814,6 +1690,107 @@ if [[ "$action" == read ]]; then
   else
     jq -r '.last_assistant_message // ""' "$turn_file"
   fi
+  exit 0
+fi
+
+if [[ "$action" == tail ]]; then
+  tail_lines=40
+  follow=false
+  while (( $# > 0 )); do
+    case "$1" in
+      -n)
+        [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || fail '-n needs a non-negative integer'
+        tail_lines=$2; shift 2 ;;
+      -f|--follow) follow=true; shift ;;
+      *) fail "unknown tail option: $1" ;;
+    esac
+  done
+  rmdir "$lock" 2>/dev/null || true
+  trap - EXIT
+  if is_detached_engine "$engine"; then
+    lf="$state/${engine}-log-$name.jsonl"
+    ef="$state/${engine}-err-$name.log"
+    seen_lines=0
+    if [[ -f "$lf" ]]; then
+      total_lines=$(wc -l < "$lf" | tr -d ' ')
+      if (( total_lines > tail_lines )); then
+        sed -n "$((total_lines - tail_lines + 1)),\$p" "$lf" | render_log_lines "$engine" /dev/stdin
+      else
+        render_log_lines "$engine" "$lf"
+      fi
+      seen_lines=$total_lines
+    fi
+    if [[ -s "$ef" ]]; then
+      tail -n 20 -- "$ef" | sed 's/^/[stderr] /'
+    fi
+    if [[ "$follow" == true ]]; then
+      while detached_pid_alive "$engine" "$name"; do
+        sleep 0.5
+        if [[ -f "$lf" ]]; then
+          total_lines=$(wc -l < "$lf" | tr -d ' ')
+          if (( total_lines > seen_lines )); then
+            sed -n "$((seen_lines + 1)),${total_lines}p" "$lf" | render_log_lines "$engine" /dev/stdin
+            seen_lines=$total_lines
+          fi
+        fi
+      done
+      if [[ -f "$lf" ]]; then
+        total_lines=$(wc -l < "$lf" | tr -d ' ')
+        if (( total_lines > seen_lines )); then
+          sed -n "$((seen_lines + 1)),${total_lines}p" "$lf" | render_log_lines "$engine" /dev/stdin
+        fi
+      fi
+    fi
+    exit 0
+  fi
+  while true; do
+    read_panes
+    session_status
+    case "$status" in
+      closed) fail "'$name' was closed outside merc; recorded ID is stale" ;;
+      unverified) fail "cannot inspect '$name' terminal or it has additional windows or panes" ;;
+    esac
+    if [[ "$follow" == true ]]; then printf '\033[H\033[2J'; fi
+    pool_tmux capture-pane -p -t "$pane" -S "-$tail_lines" | tail -n "$tail_lines"
+    [[ "$follow" == true && "$status" == open ]] || exit 0
+    sleep 1
+  done
+fi
+
+if [[ "$action" == stop ]]; then
+  if is_detached_engine "$engine"; then
+    pf="$state/${engine}-pid-$name"
+    if detached_pid_alive "$engine" "$name"; then
+      IFS= read -r pid < "$pf"
+      pkill -P "$pid" 2>/dev/null || true
+      kill "$pid" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        pkill -9 -P "$pid" 2>/dev/null || true
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+      rm -f -- "$pf"
+      printf 'stopped active %s turn for %s (session preserved)\n' "$engine" "$name"
+    else
+      rm -f -- "$pf"
+      printf 'no active turn for %s\n' "$name"
+    fi
+    exit 0
+  fi
+  read_panes
+  session_status
+  case "$status" in
+    closed) fail "'$name' was closed outside merc; recorded ID is stale" ;;
+    unverified) fail "cannot inspect '$name' terminal or it has additional windows or panes" ;;
+    exited) fail "'$name' has no running Claude CLI; refusing input" ;;
+  esac
+  pool_tmux send-keys -t "$pane" Escape
+  sleep 0.1
+  pool_tmux send-keys -t "$pane" C-c
+  printf 'interrupt sent to %s\n' "$name"
   exit 0
 fi
 
@@ -858,9 +1835,8 @@ if [[ "$action" == wait ]]; then
         exit 0
       fi
     fi
-    if [[ "$engine" == codex ]]; then
-      if ! codex_pid_alive "$name"; then
-        # Re-check turn file once after process exit before failing.
+    if is_detached_engine "$engine"; then
+      if ! detached_pid_alive "$engine" "$name"; then
         if [[ -f "$turn_file" ]]; then
           cur_seq=$(jq -r '.seq // 0' "$turn_file" 2>/dev/null || printf '0')
           if [[ "$cur_seq" =~ ^[0-9]+$ ]] && (( cur_seq > after_seq )); then
@@ -888,32 +1864,57 @@ if [[ "$action" == wait ]]; then
   done
 fi
 
-if [[ "$engine" == codex ]]; then
+if [[ "$action" == close ]]; then
+  wt_repo=; wt_path=; wt_branch=
+  if [[ "$cleanup_worktree" == true ]]; then
+    [[ -f "$wt_file" ]] || fail "no managed worktree recorded for '$name'"
+    wt_repo=$(jq -r '.repo // ""' "$wt_file")
+    wt_path=$(jq -r '.path // ""' "$wt_file")
+    wt_branch=$(jq -r '.branch // ""' "$wt_file")
+    if [[ -n "$wt_path" && -d "$wt_path" ]]; then
+      dirty_out=$(git -C "$wt_path" status --porcelain 2>/dev/null || true)
+      [[ -z "$dirty_out" ]] || fail "worktree at $wt_path has uncommitted changes; commit/stash or close without --cleanup-worktree"
+    fi
+  elif [[ -f "$wt_file" ]]; then
+    wt_path=$(jq -r '.path // ""' "$wt_file")
+    wt_branch=$(jq -r '.branch // ""' "$wt_file")
+  fi
+fi
+
+if is_detached_engine "$engine"; then
   if [[ "$action" == close ]]; then
-    if codex_pid_alive "$name"; then
-      pid=$(cat "$state/codex-pid-$name")
+    if detached_pid_alive "$engine" "$name"; then
+      pid=$(cat "$state/${engine}-pid-$name")
+      pkill -P "$pid" 2>/dev/null || true
       kill "$pid" 2>/dev/null || true
       for _ in 1 2 3 4 5 6 7 8 9 10; do
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.2
       done
     fi
-    rm -f -- "$record" "$turn_file" "$sent_seq_file" "$state/controller-$name.md" \
-      "$state/codex-args-$name.json" "$state/codex-pid-$name" \
-      "$state/codex-log-$name.jsonl" "$state/codex-err-$name.log" "$state/codex-out-$name.txt"
+    rm -f -- "$record" "$turn_file" "$hist_file" "$sent_seq_file" "$state/controller-$name.md" \
+      "$state/${engine}-args-$name.json" "$state/${engine}-pid-$name" \
+      "$state/${engine}-log-$name.jsonl" "$state/${engine}-err-$name.log" "$state/${engine}-out-$name.txt" \
+      "$wt_file"
+    if [[ "$cleanup_worktree" == true && -n "$wt_repo" && -n "$wt_path" ]]; then
+      if [[ -d "$wt_path" ]]; then git -C "$wt_repo" worktree remove "$wt_path" >/dev/null; fi
+      printf 'Removed clean worktree %s\n' "$wt_path"
+    elif [[ -n "$wt_path" ]]; then
+      printf 'Worktree kept at %s (branch %s)\n' "$wt_path" "$wt_branch"
+    fi
     printf 'close submitted for %s\n' "$name"
     exit 0
   elif [[ "$action" == compact ]]; then
     fail 'compact is only supported for claude engine'
   elif [[ "$action" == clear ]]; then
-    codex_pid_alive "$name" && fail "'$name' is currently running a codex turn; wait or close first"
-    printf '%s\n%s\n%s\n%s\n%s\n' "codex" "$dir" "-" "$launch_id" "codex" > "$record.tmp.$$"
+    detached_pid_alive "$engine" "$name" && fail "'$name' is currently running a $engine turn; wait, stop or close first"
+    printf '%s\n%s\n%s\n%s\n%s\n' "$engine" "$dir" "-" "$launch_id" "$engine" > "$record.tmp.$$"
     mv -f -- "$record.tmp.$$" "$record"
     printf 'clear submitted for %s\n' "$name"
     exit 0
   elif [[ "$action" == send ]]; then
-    codex_pid_alive "$name" && fail "'$name' is currently running a codex turn; wait for it before sending again"
-    prompt_file="$state/codex-prompt-$name.$$"
+    detached_pid_alive "$engine" "$name" && fail "'$name' is currently running a $engine turn; wait or stop it before sending again"
+    prompt_file="$state/${engine}-prompt-$name.$$"
     if [[ "$1" == --file ]]; then
       [[ $# -eq 2 && -f "$2" ]] || fail 'send --file needs an existing file path'
       body_source=$2
@@ -946,8 +1947,8 @@ if [[ "$engine" == codex ]]; then
     [[ "$after_seq" =~ ^[0-9]+$ ]] || after_seq=0
     printf '%s\n' "$after_seq" > "$sent_seq_file"
     self=$(cd -- "$(dirname -- "$0")" && pwd -P)/${0##*/}
-    nohup /bin/bash "$self" --internal-codex-run "$state" "$name" "$prompt_file" >/dev/null 2>&1 < /dev/null &
-    printf '%s\n' "$!" > "$state/codex-pid-$name"
+    nohup /bin/bash "$self" "--internal-${engine}-run" "$state" "$name" "$prompt_file" >/dev/null 2>&1 < /dev/null &
+    printf '%s\n' "$!" > "$state/${engine}-pid-$name"
     printf 'send submitted for %s (after_seq=%s)\n' "$name" "$after_seq"
     exit 0
   fi
@@ -962,7 +1963,13 @@ case "$status" in
 esac
 if [[ "$action" == close ]]; then
   pool_tmux kill-session -t "$sid"
-  rm -f -- "$record" "$state/settings-$name.json" "$turn_file" "$sent_seq_file" "$state/controller-$name.md"
+  rm -f -- "$record" "$state/settings-$name.json" "$turn_file" "$hist_file" "$sent_seq_file" "$state/controller-$name.md" "$wt_file"
+  if [[ "$cleanup_worktree" == true && -n "$wt_repo" && -n "$wt_path" ]]; then
+    if [[ -d "$wt_path" ]]; then git -C "$wt_repo" worktree remove "$wt_path" >/dev/null; fi
+    printf 'Removed clean worktree %s\n' "$wt_path"
+  elif [[ -n "$wt_path" ]]; then
+    printf 'Worktree kept at %s (branch %s)\n' "$wt_path" "$wt_branch"
+  fi
 elif [[ "$action" == send ]]; then
   tmp_msg="$state/send-$name.tmp.$$"
   trap 'rm -f -- "$tmp_msg"; rmdir "$lock" 2>/dev/null || true' EXIT

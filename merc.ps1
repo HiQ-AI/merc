@@ -578,27 +578,33 @@ function Usage {
     @'
 Usage: merc.ps1 version
        merc.ps1 skill install [directory]
-       merc.ps1 [global options] open [--engine <claude|codex>] <name> [dir] [-- <engine args...>]
-       merc.ps1 [global options] resume [--engine <claude|codex>] <name> [session-uuid] [dir] [-- <engine args...>]
+       merc.ps1 preset list | show <name> | rm <name> | set <name> --engine <eng> [-- <args...>]
+       merc.ps1 [global options] open <name> [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [--worktree <branch>] [-- <args...>]
+       merc.ps1 [global options] resume <name> [uuid] [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [-- <args...>]
        merc.ps1 [global options] send <name> (<text> | --file <path> | -)
        merc.ps1 [global options] read <name> [--pane] [--json]
+       merc.ps1 [global options] tail <name> [-n <lines>] [-f|--follow]
+       merc.ps1 [global options] stop <name>
        merc.ps1 [global options] wait <name> [--after <seq>] [--timeout <sec>] [--json]
        merc.ps1 [global options] clear <name>
        merc.ps1 [global options] compact <name> [instructions]
-       merc.ps1 [global options] close <name>
+       merc.ps1 [global options] close <name> [--cleanup-worktree]
        merc.ps1 [global options] view <name>
        merc.ps1 [global options] list
+       merc.ps1 [global options] top [--once] [--interval <sec>] [--all-owners]
+       merc.ps1 [global options] stats [--json] [--all-owners]
        merc.ps1 [global options] msg post --from NAME --to NAME [--kind post|info|done] BODY
        merc.ps1 [global options] msg ask --from NAME --to NAME [--timeout SEC] [--notify] BODY
        merc.ps1 [global options] msg reply --from NAME --to-msg ID BODY (text, --file PATH or -)
        merc.ps1 [global options] msg inbox --for NAME [--after SEQ]
-       merc.ps1 [global options] msg watch --for NAME [--after SEQ] [--timeout SEC] [--worker NAME[:SEQ]]...
+       merc.ps1 [global options] msg watch --for NAME [--after SEQ] [--timeout SEC] [--all] [--since-now] [--worker NAME[:SEQ]]...
        merc.ps1 [global options] msg log [--limit 20]
 
 Global options (before the command):
   --owner <controller-id>          Scope every command to this controller's private state namespace.
   --controller <session-name>     Route questions to the controller on open/resume.
-  --engine <claude|codex>         Select engine (default: claude). Reused on resume if omitted.
+  --engine <claude|codex|gemini>  Select engine (default: claude). Reused on resume if omitted.
+  --preset <name>                 Apply a saved preset from presets.json.
   --state-dir <path>              Use an explicit private state directory.
   --check                         Validate without creating state or opening a window.
   --terminal-path <absolute .exe> Use a PowerShell host or an explicit wrapper.
@@ -692,6 +698,8 @@ function Read-Record([string] $Path, [switch] $SkipMissing) {
     $recordEngine = if ($record.ContainsKey('engine') -and $record.engine) { [string]$record.engine } else { 'claude' }
     if ($recordEngine -ceq 'codex') {
         if ($record.ContainsKey('codexThreadId') -and $record.codexThreadId -cne '-' -and -not (Test-Uuid ([string]$record.codexThreadId))) { Fail 'invalid recorded Codex thread UUID' }
+    } elseif ($recordEngine -ceq 'gemini') {
+        if ($record.ContainsKey('geminiSessionId') -and -not ($record.geminiSessionId -is [string])) { Fail 'invalid recorded Gemini session ID' }
     } else {
         foreach ($key in @('processId', 'processStartTicks', 'pipeName', 'token')) { if (-not $record.ContainsKey($key)) { Fail 'invalid state record' } }
         if (($record.processId -isnot [long] -and $record.processId -isnot [int]) -or
@@ -811,20 +819,21 @@ function Invoke-Message {
     $op = $tokens[0]; $tokens.RemoveAt(0)
     $options = @{
         post = 'from','to','kind','file'; ask = 'from','to','timeout','notify','file'
-        reply = 'from','to-msg','file'; inbox = 'for','after'; watch = 'for','after','timeout','worker'; log = 'limit'
+        reply = 'from','to-msg','file'; inbox = 'for','after'; watch = 'for','after','timeout','worker','all','since-now'; log = 'limit'
     }
     if ($op -cnotin $options.Keys) { Fail 'unknown msg subcommand' }
-    $opt = @{ after = 0; limit = 20; timeout = ($op -ceq 'watch' ? 3600 : 600); kind = $op }
+    $opt = @{ after = 0; limit = 20; timeout = ($op -ceq 'watch' ? 3600 : 600); kind = $op; all = $false; 'since-now' = $false; afterSet = $false }
     $workers = @{}
     while ($tokens.Count -and $tokens[0].StartsWith('--')) {
         $key = $tokens[0].Substring(2); $tokens.RemoveAt(0)
         if ($key -cnotin $options[$op]) { Fail "unknown msg $op option: --$key" }
-        if ($key -eq 'notify') { $opt.notify = $true; continue }
+        if ($key -in @('notify', 'all', 'since-now')) { $opt[$key] = $true; continue }
         if (!$tokens.Count -or !$tokens[0]) { Fail "--$key needs a value" }
         $value = $tokens[0]; $tokens.RemoveAt(0)
         if ($key -in 'after','limit','timeout') {
             if ($value -notmatch '^[0-9]+$') { Fail "invalid --$key" }
             $opt[$key] = [long]$value
+            if ($key -eq 'after') { $opt.afterSet = $true }
         } elseif ($key -eq 'worker') {
             $parts = $value.Split(':'); $worker = $parts[0]; Assert-Name $worker
             $turn = Join-Path $state "turn-$worker.json"
@@ -873,6 +882,10 @@ function Invoke-Message {
         }
         if (!$opt['for']) { Fail '--for required' }
     }
+    if ($op -eq 'watch' -and $opt['since-now'] -and -not $opt.afterSet) {
+        $existingRows = @(Read-Messages $board)
+        if ($existingRows.Count -gt 0) { $opt.after = [long]$existingRows[-1].seq }
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         if ($op -eq 'ask') {
@@ -889,6 +902,22 @@ function Invoke-Message {
                 if ($op -eq 'inbox') { $result['for'] = $opt['for'] } else { $result.source = 'bus' }
                 $result | ConvertTo-Json -Depth 5 -Compress
                 return
+            }
+            if ($op -eq 'watch' -and $opt.all -and [IO.Directory]::Exists($state)) {
+                foreach ($sf in Get-ChildItem -LiteralPath $state -Filter 'session-*.json' -File -Force) {
+                    $rec = Read-Record $sf.FullName -SkipMissing
+                    if ($null -eq $rec -or -not $rec.ContainsKey('name')) { continue }
+                    $wn = [string]$rec.name
+                    $tp = Join-Path $state "turn-$wn.json"
+                    if (-not $workers.ContainsKey($tp)) {
+                        $sp = Join-Path $state "sent-$wn.seq"
+                        if ($opt['since-now']) {
+                            $workers[$tp] = if ([IO.File]::Exists($tp)) { [long]([IO.File]::ReadAllText($tp) | ConvertFrom-Json).seq } else { 0 }
+                        } elseif ([IO.File]::Exists($sp)) { $workers[$tp] = [long][IO.File]::ReadAllText($sp).Trim() }
+                        elseif ([IO.File]::Exists($tp)) { $workers[$tp] = [long]([IO.File]::ReadAllText($tp) | ConvertFrom-Json).seq }
+                        else { $workers[$tp] = 0 }
+                    }
+                }
             }
             $events = @(foreach ($path in $workers.Keys) {
                 if ([IO.File]::Exists($path)) {
@@ -917,8 +946,288 @@ function Write-AtomicJson([string] $Path, $Value) {
     [IO.File]::Move($tmp, $Path, $true)
 }
 
-function Test-CodexPidAlive([string] $State, [string] $Name) {
-    $pidPath = Join-Path $State "codex-pid-$Name"
+function Get-PresetsPath {
+    $dir = if ($env:MERC_CONFIG_DIR) { $env:MERC_CONFIG_DIR }
+        elseif ($env:APPDATA) { Join-Path $env:APPDATA 'merc' }
+        else { Join-Path (Join-Path $HOME '.config') 'merc' }
+    return Join-Path $dir 'presets.json'
+}
+
+function Read-PresetsFile {
+    $p = Get-PresetsPath
+    if (-not [IO.File]::Exists($p)) { return @{} }
+    $raw = [IO.File]::ReadAllText($p, [Text.UTF8Encoding]::new($false))
+    if ([string]::IsNullOrWhiteSpace($raw)) { return @{} }
+    $parsed = $raw | ConvertFrom-Json -AsHashtable
+    if ($parsed -isnot [Collections.IDictionary]) { Fail "invalid presets file: $p" }
+    return $parsed
+}
+
+function Save-PresetsFile($Data) {
+    $p = Get-PresetsPath
+    $dir = Split-Path -Parent $p
+    if (-not [IO.Directory]::Exists($dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Write-AtomicJson $p $Data
+}
+
+function Test-TransientError([string] $Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    $low = $Text.ToLowerInvariant()
+    if ($low -match 'model_not_found|unauthorized|invalid_request|invalid_api_key|rate_limit|insufficient_quota|quota|permission denied|operation not permitted|401|403|429') {
+        return $false
+    }
+    return ($low -match 'server_error|overloaded|500|502|503|504|econnreset|etimedout|connection reset|timed out|timeout|stream disconnected|unexpected eof|network error|socket hang up|temporarily unavailable|bad gateway|service unavailable')
+}
+
+function Get-RetryDelays {
+    $raw = if ($null -ne $env:MERC_RETRY_DELAYS) { [string]$env:MERC_RETRY_DELAYS } else { '30 60 120' }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+    return @($raw -split '\s+' | Where-Object { $_ -match '^[0-9]+$' } | ForEach-Object { [int]$_ })
+}
+
+function Assert-EngineArgs([string] $EngineName, [string[]] $EngArgs) {
+    if ($EngineName -ceq 'codex') {
+        foreach ($argument in $EngArgs) {
+            if ($argument.IndexOf([char]0) -ge 0) { Fail 'Codex arguments must not contain NUL' }
+            if ($argument -cmatch '\A--(?:json|ephemeral|output-last-message|cd)(?:=|\z)' -or $argument -cmatch '\A-[^-]*[oC]') {
+                Fail 'reserved Codex argument; merc manages --json, -o, -C and session persistence'
+            }
+        }
+    } elseif ($EngineName -ceq 'gemini') {
+        foreach ($argument in $EngArgs) {
+            if ($argument.IndexOf([char]0) -ge 0) { Fail 'Gemini arguments must not contain NUL' }
+            if ($argument -cmatch '\A(?:--output-format|--prompt|--resume)(?:=|\z)' -or $argument -cmatch '\A-(?:o|p|r)') {
+                Fail 'reserved Gemini argument; merc manages --output-format, -p and --resume'
+            }
+        }
+    } else {
+        foreach ($argument in $EngArgs) {
+            if ($argument.IndexOf([char]0) -ge 0) { Fail 'Claude arguments must not contain NUL (not representable in a Windows command line)' }
+            if ($argument -cmatch '\A--settings(?:=|\z)') { Fail 'reserved Claude settings argument; merc installs a session-only StopFailure hook' }
+            if ($argument -cmatch '\A--(?:name|print|bg|background)(?:=|\z)' -or ($argument -cmatch '\A-[^-].*[np]' -or $argument -cmatch '\A-[np]')) {
+                Fail 'reserved Claude mode/name argument; print/background and name overrides are not allowed'
+            }
+            if ($argument -cmatch '\A--(?:resume|continue|session-id|fork-session)(?:=|\z)' -or ($argument -cmatch '\A-[^-].*[rc]' -or $argument -cmatch '\A-[rc]')) {
+                Fail 'reserved Claude session argument; merc assigns the session ID (use merc resume)'
+            }
+        }
+    }
+}
+
+function Invoke-PresetCommand($ArgsList) {
+    $sub = if ($ArgsList.Count -gt 0) { [string]$ArgsList[0] } else { 'list' }
+    if ($ArgsList.Count -gt 0) { $ArgsList.RemoveAt(0) }
+    switch -CaseSensitive ($sub) {
+        'list' {
+            if ($ArgsList.Count -ne 0) { Fail 'preset list takes no arguments' }
+            $data = Read-PresetsFile
+            foreach ($k in ($data.Keys | Sort-Object)) {
+                $entry = $data[$k]
+                $eng = if ($entry -is [Collections.IDictionary] -and $entry.ContainsKey('engine')) { [string]$entry.engine } else { 'claude' }
+                $ea = if ($entry -is [Collections.IDictionary] -and $entry.ContainsKey('args')) { @($entry.args) -join ' ' } else { '' }
+                Write-Output "$k`t$eng`t$ea"
+            }
+        }
+        'show' {
+            if ($ArgsList.Count -ne 1) { Fail 'usage: merc preset show <name>' }
+            $pname = [string]$ArgsList[0]; Assert-Name $pname
+            $data = Read-PresetsFile
+            if (-not $data.ContainsKey($pname)) { Fail "preset not found: $pname" }
+            $data[$pname] | ConvertTo-Json -Depth 6
+        }
+        { $_ -cin @('rm', 'delete') } {
+            if ($ArgsList.Count -ne 1) { Fail 'usage: merc preset rm <name>' }
+            $pname = [string]$ArgsList[0]; Assert-Name $pname
+            $data = Read-PresetsFile
+            if (-not $data.ContainsKey($pname)) { Fail "preset not found: $pname" }
+            $null = $data.Remove($pname)
+            Save-PresetsFile $data
+            Write-Output "Removed preset $pname"
+        }
+        'set' {
+            if ($ArgsList.Count -lt 1) { Fail 'usage: merc preset set <name> --engine <claude|codex|gemini> [-- <args...>]' }
+            $pname = [string]$ArgsList[0]; $ArgsList.RemoveAt(0); Assert-Name $pname
+            $peng = $null
+            $pargs = @()
+            while ($ArgsList.Count -gt 0) {
+                $tok = [string]$ArgsList[0]; $ArgsList.RemoveAt(0)
+                if ($tok -ceq '--engine') {
+                    if ($null -ne $peng -or $ArgsList.Count -eq 0) { Fail '--engine needs claude, codex or gemini' }
+                    $peng = [string]$ArgsList[0]; $ArgsList.RemoveAt(0)
+                    if ($peng -cnotin @('claude', 'codex', 'gemini')) { Fail "invalid engine '$peng'; use claude, codex or gemini" }
+                } elseif ($tok -ceq '--') {
+                    $pargs = @($ArgsList.ToArray())
+                    break
+                } else { Fail "unknown preset set option: $tok (pass engine args after --)" }
+            }
+            if (-not $peng) { Fail 'preset set requires --engine <claude|codex|gemini>' }
+            if ($pargs.Count -gt 0) { Assert-EngineArgs $peng $pargs }
+            $data = Read-PresetsFile
+            $data[$pname] = @{ engine = $peng; args = $pargs }
+            Save-PresetsFile $data
+            Write-Output "Saved preset $pname ($peng)"
+        }
+        default { Fail 'usage: merc preset list | show <name> | set <name> --engine <eng> [-- <args...>] | rm <name>' }
+    }
+}
+
+function Append-TurnHistory([string] $State, [string] $Name, $TurnObj) {
+    $histPath = Join-Path $State "turns-$Name.jsonl"
+    [IO.File]::AppendAllText($histPath, ($TurnObj | ConvertTo-Json -Depth 8 -Compress) + "`n", [Text.UTF8Encoding]::new($false))
+}
+
+function Get-StateDirectories([string] $RootDir, [string] $CurrentState, [string] $OwnerName, [bool] $AllOwners) {
+    $dirs = [Collections.Generic.List[hashtable]]::new()
+    if ($AllOwners) {
+        $ownersDir = Join-Path $RootDir 'owners'
+        if ([IO.Directory]::Exists($ownersDir)) {
+            foreach ($d in Get-ChildItem -LiteralPath $ownersDir -Directory -Filter 'owner-*.state' -Force) {
+                $lbl = $d.Name -replace '^owner-', '' -replace '\.state$', ''
+                $dirs.Add(@{ path = $d.FullName; label = $lbl })
+            }
+        }
+        if ([IO.Directory]::Exists($RootDir)) {
+            $hasLegacy = (@(Get-ChildItem -LiteralPath $RootDir -Filter 'session-*.json' -File -Force -ErrorAction SilentlyContinue).Count -gt 0) -or [IO.File]::Exists((Join-Path $RootDir 'messages.jsonl'))
+            if ($hasLegacy) { $dirs.Add(@{ path = $RootDir; label = 'default' }) }
+        }
+    } elseif ([IO.Directory]::Exists($CurrentState)) {
+        $dirs.Add(@{ path = $CurrentState; label = if ($OwnerName) { $OwnerName.ToLowerInvariant() } else { 'default' } })
+    }
+    return @($dirs.ToArray())
+}
+
+function Invoke-StatsCommand([string] $RootDir, [string] $CurrentState, [string] $OwnerName, $ArgsList) {
+    $wantJson = $false; $allOwners = $false
+    foreach ($tok in $ArgsList) {
+        if ($tok -ceq '--json') { $wantJson = $true }
+        elseif ($tok -ceq '--all-owners') { $allOwners = $true }
+        else { Fail "unknown stats option: $tok" }
+    }
+    $sdirs = Get-StateDirectories $RootDir $CurrentState $OwnerName $allOwners
+    $workers = [Collections.Generic.List[hashtable]]::new()
+    foreach ($entry in $sdirs) {
+        $sdir = [string]$entry.path; $slabel = [string]$entry.label
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($hf in Get-ChildItem -LiteralPath $sdir -Filter 'turns-*.jsonl' -File -Force -ErrorAction SilentlyContinue) {
+            $wn = $hf.Name -replace '^turns-', '' -replace '\.jsonl$', ''
+            $null = $seen.Add($wn)
+            $rows = @()
+            foreach ($line in [IO.File]::ReadAllLines($hf.FullName)) {
+                if ($line) { try { $rows += ($line | ConvertFrom-Json -AsHashtable) } catch { } }
+            }
+            if ($rows.Count -eq 0) { continue }
+            $eng = if ($rows[0].ContainsKey('engine')) { [string]$rows[0].engine } else { 'claude' }
+            $errs = 0; $rets = 0; $inTok = 0L; $caTok = 0L; $outTok = 0L; $dur = 0L
+            foreach ($r in $rows) {
+                if ($r.ContainsKey('exit_code') -and [int]$r.exit_code -ne 0) { $errs++ }
+                if ($r.ContainsKey('retries')) { $rets += [int]$r.retries }
+                if ($r.ContainsKey('duration_ms')) { $dur += [long]$r.duration_ms }
+                if ($r.ContainsKey('usage') -and $r.usage -is [Collections.IDictionary]) {
+                    if ($r.usage.ContainsKey('input_tokens')) { $inTok += [long]$r.usage.input_tokens }
+                    if ($r.usage.ContainsKey('cached_tokens')) { $caTok += [long]$r.usage.cached_tokens }
+                    if ($r.usage.ContainsKey('output_tokens')) { $outTok += [long]$r.usage.output_tokens }
+                }
+            }
+            $workers.Add(@{ owner = $slabel; name = $wn; engine = $eng; turns = $rows.Count; errors = $errs; retries = $rets; input_tokens = $inTok; cached_tokens = $caTok; output_tokens = $outTok; duration_ms = $dur })
+        }
+        foreach ($tf in Get-ChildItem -LiteralPath $sdir -Filter 'turn-*.json' -File -Force -ErrorAction SilentlyContinue) {
+            $wn = $tf.Name -replace '^turn-', '' -replace '\.json$', ''
+            if ($seen.Contains($wn)) { continue }
+            try { $r = [IO.File]::ReadAllText($tf.FullName) | ConvertFrom-Json -AsHashtable } catch { continue }
+            $eng = if ($r.ContainsKey('engine')) { [string]$r.engine } else { 'claude' }
+            $u = if ($r.ContainsKey('usage') -and $r.usage -is [Collections.IDictionary]) { $r.usage } else { @{} }
+            $workers.Add(@{
+                owner = $slabel; name = $wn; engine = $eng
+                turns = if ($r.ContainsKey('seq')) { [int]$r.seq } else { 1 }
+                errors = if ($r.ContainsKey('exit_code') -and [int]$r.exit_code -ne 0) { 1 } else { 0 }
+                retries = if ($r.ContainsKey('retries')) { [int]$r.retries } else { 0 }
+                input_tokens = if ($u.ContainsKey('input_tokens')) { [long]$u.input_tokens } else { 0L }
+                cached_tokens = if ($u.ContainsKey('cached_tokens')) { [long]$u.cached_tokens } else { 0L }
+                output_tokens = if ($u.ContainsKey('output_tokens')) { [long]$u.output_tokens } else { 0L }
+                duration_ms = if ($r.ContainsKey('duration_ms')) { [long]$r.duration_ms } else { 0L }
+            })
+        }
+    }
+    $totTurns = 0; $totErr = 0; $totRet = 0; $totIn = 0L; $totCa = 0L; $totOut = 0L; $totDur = 0L
+    foreach ($w in $workers) {
+        $totTurns += $w.turns; $totErr += $w.errors; $totRet += $w.retries
+        $totIn += $w.input_tokens; $totCa += $w.cached_tokens; $totOut += $w.output_tokens; $totDur += $w.duration_ms
+    }
+    $ownerDisp = if ($allOwners) { 'all' } elseif ($OwnerName) { $OwnerName.ToLowerInvariant() } else { 'default' }
+    $payload = @{
+        owner = $ownerDisp
+        totals = @{ turns = $totTurns; errors = $totErr; retries = $totRet; input_tokens = $totIn; cached_tokens = $totCa; output_tokens = $totOut; duration_ms = $totDur }
+        workers = @($workers.ToArray())
+    }
+    if ($wantJson) { $payload | ConvertTo-Json -Depth 6 -Compress; return }
+    Write-Output ('{0,-18} {1,-7} {2,5} {3,4} {4,5} {5,8} {6,8} {7,8} {8,8}' -f 'NAME','ENGINE','TURNS','ERR','RETRY','INPUT','CACHED','OUTPUT','DURATION')
+    foreach ($w in $workers) {
+        $ds = if ($w.duration_ms -le 0) { '-' } elseif ($w.duration_ms -lt 1000) { "$($w.duration_ms)ms" } else { '{0:F1}s' -f ($w.duration_ms / 1000.0) }
+        Write-Output ('{0,-18} {1,-7} {2,5} {3,4} {4,5} {5,8} {6,8} {7,8} {8,8}' -f $w.name,$w.engine,$w.turns,$w.errors,$w.retries,$w.input_tokens,$w.cached_tokens,$w.output_tokens,$ds)
+    }
+    $tds = if ($totDur -le 0) { '-' } elseif ($totDur -lt 1000) { "${totDur}ms" } else { '{0:F1}s' -f ($totDur / 1000.0) }
+    Write-Output ('{0,-18} {1,-7} {2,5} {3,4} {4,5} {5,8} {6,8} {7,8} {8,8}' -f 'TOTAL','-',$totTurns,$totErr,$totRet,$totIn,$totCa,$totOut,$tds)
+}
+
+function Invoke-TopCommand([string] $RootDir, [string] $CurrentState, [string] $OwnerName, $ArgsList) {
+    $allOwners = $false
+    foreach ($tok in $ArgsList) {
+        if ($tok -ceq '--once') { }
+        elseif ($tok -ceq '--all-owners') { $allOwners = $true }
+        elseif ($tok -ceq '--interval') { }
+        elseif ($tok -match '^[0-9]+$') { }
+        else { Fail "unknown top option: $tok" }
+    }
+    $sdirs = Get-StateDirectories $RootDir $CurrentState $OwnerName $allOwners
+    $ownerDisp = if ($allOwners) { 'all' } elseif ($OwnerName) { $OwnerName.ToLowerInvariant() } else { 'default' }
+    $rows = @(); $asks = @(); $recents = @()
+    $runningC = 0; $openC = 0
+    foreach ($entry in $sdirs) {
+        $sdir = [string]$entry.path; $slabel = [string]$entry.label
+        foreach ($sf in Get-ChildItem -LiteralPath $sdir -Filter 'session-*.json' -File -Force -ErrorAction SilentlyContinue) {
+            $rec = Read-Record $sf.FullName -SkipMissing
+            if ($null -eq $rec) { continue }
+            $eng = if ($rec.ContainsKey('engine') -and $rec.engine) { [string]$rec.engine } else { 'claude' }
+            $st = if ($eng -cin @('codex', 'gemini')) { if (Test-DetachedPidAlive $sdir $eng $rec.name) { 'running' } else { 'open' } } else { 'open' }
+            if ($st -ceq 'running') { $runningC++ } else { $openC++ }
+            $tp = Join-Path $sdir "turn-$($rec.name).json"
+            $seq = 0; $rc = '-'; $sum = '-'
+            if ([IO.File]::Exists($tp)) {
+                try {
+                    $t = [IO.File]::ReadAllText($tp) | ConvertFrom-Json -AsHashtable
+                    if ($t.ContainsKey('seq')) { $seq = $t.seq }
+                    if ($t.ContainsKey('exit_code')) { $rc = $t.exit_code }
+                    if ($t.ContainsKey('last_assistant_message')) { $sum = ([string]$t.last_assistant_message -replace '[\r\n\t]+', ' '); if ($sum.Length -gt 60) { $sum = $sum.Substring(0,60) } }
+                } catch { }
+            }
+            $rows += ('{0,-18} {1,-7} {2,-8} {3,-4} {4,-4} {5}' -f $rec.name,$eng,$st,$seq,$rc,$sum)
+        }
+        $bp = Join-Path $sdir 'messages.jsonl'
+        if ([IO.File]::Exists($bp)) {
+            $msgs = @(Read-Messages $bp)
+            $replied = [Collections.Generic.HashSet[string]]::new()
+            foreach ($m in $msgs) { if ($m.reply_to) { $null = $replied.Add([string]$m.reply_to) } }
+            foreach ($m in $msgs) {
+                if ($m.kind -ceq 'ask' -and -not $replied.Contains([string]$m.id)) {
+                    $asks += "  [$($m.seq)] $slabel $($m.id) $($m.from) -> $($m.to): $($m.body)"
+                }
+            }
+            foreach ($m in ($msgs | Select-Object -Last 5)) {
+                $recents += "  [$($m.seq)] $slabel $($m.kind) $($m.from) -> $($m.to): $($m.body)"
+            }
+        }
+    }
+    Write-Output "merc top | owner=$ownerDisp | $(Get-Date -Format 'HH:mm:ss') | running=$runningC open=$openC | pending_asks=$($asks.Count)`n"
+    Write-Output ('{0,-18} {1,-7} {2,-8} {3,-4} {4,-4} {5}' -f 'NAME','ENGINE','STATE','TURN','EXIT','SUMMARY')
+    if ($rows.Count) { foreach ($r in $rows) { Write-Output $r } } else { Write-Output '  (no workers)' }
+    Write-Output "`nPending Asks:"
+    if ($asks.Count) { foreach ($a in $asks) { Write-Output $a } } else { Write-Output '  (none)' }
+    Write-Output "`nRecent Messages:"
+    if ($recents.Count) { foreach ($r in $recents) { Write-Output $r } } else { Write-Output '  (none)' }
+}
+
+function Test-DetachedPidAlive([string] $State, [string] $EngineName, [string] $Name) {
+    $pidPath = Join-Path $State "$EngineName-pid-$Name"
     if (-not [IO.File]::Exists($pidPath)) { return $false }
     $raw = [IO.File]::ReadAllText($pidPath).Trim()
     if ($raw -notmatch '^[0-9]+$') { return $false }
@@ -926,6 +1235,10 @@ function Test-CodexPidAlive([string] $State, [string] $Name) {
         $proc = [Diagnostics.Process]::GetProcessById([int]$raw)
         try { return -not $proc.HasExited } finally { $proc.Dispose() }
     } catch [ArgumentException] { return $false }
+}
+
+function Test-CodexPidAlive([string] $State, [string] $Name) {
+    return (Test-DetachedPidAlive $State 'codex' $Name)
 }
 
 function Invoke-CodexRun([string] $State, [string] $Name, [string] $PromptPath) {
@@ -939,6 +1252,10 @@ function Invoke-CodexRun([string] $State, [string] $Name, [string] $PromptPath) 
     $rc = 0
     $msg = ''
     $threadId = ''
+    $retries = 0
+    $usage = $null
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $delays = Get-RetryDelays
     try {
         $record = Read-Record $recordPath
         $directory = [string]$record.directory
@@ -957,25 +1274,12 @@ function Invoke-CodexRun([string] $State, [string] $Name, [string] $PromptPath) 
             $cliArgs.Add('exec')
             if ($uuid -and $uuid -cne '-') {
                 $cliArgs.Add('resume'); $cliArgs.Add('--json'); $cliArgs.Add('-o'); $cliArgs.Add($outPath)
-                $pendingSandbox = $false
-                $pendingAddDir = $false
-                $pendingColor = $false
+                $pendingSandbox = $false; $pendingAddDir = $false; $pendingColor = $false
                 $addDirs = [Collections.Generic.List[string]]::new()
                 foreach ($a in $savedArgs) {
-                    if ($pendingSandbox) {
-                        $pendingSandbox = $false
-                        $cliArgs.Add('-c'); $cliArgs.Add("sandbox_mode=`"$a`"")
-                        continue
-                    }
-                    if ($pendingAddDir) {
-                        $pendingAddDir = $false
-                        $addDirs.Add($a)
-                        continue
-                    }
-                    if ($pendingColor) {
-                        $pendingColor = $false
-                        continue
-                    }
+                    if ($pendingSandbox) { $pendingSandbox = $false; $cliArgs.Add('-c'); $cliArgs.Add("sandbox_mode=`"$a`""); continue }
+                    if ($pendingAddDir) { $pendingAddDir = $false; $addDirs.Add($a); continue }
+                    if ($pendingColor) { $pendingColor = $false; continue }
                     if ($a -cin @('-s', '--sandbox')) { $pendingSandbox = $true }
                     elseif ($a.StartsWith('--sandbox=')) { $cliArgs.Add('-c'); $cliArgs.Add("sandbox_mode=`"$($a.Substring(10))`"") }
                     elseif ($a -ceq '--add-dir') { $pendingAddDir = $true }
@@ -994,44 +1298,57 @@ function Invoke-CodexRun([string] $State, [string] $Name, [string] $PromptPath) 
                 foreach ($a in $savedArgs) { $cliArgs.Add($a) }
                 $cliArgs.Add('-')
             }
-            $start = [Diagnostics.ProcessStartInfo]::new($codexCmd.Source)
-            $start.WorkingDirectory = $directory
-            $start.UseShellExecute = $false
-            $start.RedirectStandardInput = $true
-            $start.RedirectStandardOutput = $true
-            $start.RedirectStandardError = $true
-            $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
-            $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
-            foreach ($a in $cliArgs) { $start.ArgumentList.Add($a) }
-            $proc = [Diagnostics.Process]::Start($start)
             $promptText = [IO.File]::ReadAllText($PromptPath, [Text.UTF8Encoding]::new($false))
-            $proc.StandardInput.Write($promptText)
-            $proc.StandardInput.Close()
-            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-            $stderrTask = $proc.StandardError.ReadToEndAsync()
-            $proc.WaitForExit()
-            $rc = $proc.ExitCode
-            $stdout = $stdoutTask.GetAwaiter().GetResult()
-            $stderr = $stderrTask.GetAwaiter().GetResult()
-            [IO.File]::WriteAllText($logPath, $stdout, [Text.UTF8Encoding]::new($false))
-            [IO.File]::WriteAllText($errPath, $stderr, [Text.UTF8Encoding]::new($false))
-            $proc.Dispose()
+            $stdout = ''; $stderr = ''
+            while ($true) {
+                $start = [Diagnostics.ProcessStartInfo]::new($codexCmd.Source)
+                $start.WorkingDirectory = $directory
+                $start.UseShellExecute = $false
+                $start.RedirectStandardInput = $true
+                $start.RedirectStandardOutput = $true
+                $start.RedirectStandardError = $true
+                $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+                $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+                foreach ($a in $cliArgs) { $start.ArgumentList.Add($a) }
+                $proc = [Diagnostics.Process]::Start($start)
+                $proc.StandardInput.Write($promptText)
+                $proc.StandardInput.Close()
+                $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+                $stderrTask = $proc.StandardError.ReadToEndAsync()
+                $proc.WaitForExit()
+                $rc = $proc.ExitCode
+                $stdout = $stdoutTask.GetAwaiter().GetResult()
+                $stderr = $stderrTask.GetAwaiter().GetResult()
+                [IO.File]::WriteAllText($logPath, $stdout, [Text.UTF8Encoding]::new($false))
+                [IO.File]::WriteAllText($errPath, $stderr, [Text.UTF8Encoding]::new($false))
+                $proc.Dispose()
+                if ($rc -eq 0) { break }
+                if ($retries -lt $delays.Count -and (Test-TransientError "$stderr`n$stdout")) {
+                    $delay = $delays[$retries]; $retries++
+                    [IO.File]::AppendAllText($errPath, "[merc] transient error (rc=$rc), retrying in ${delay}s (attempt $retries/$($delays.Count))`n")
+                    Start-Sleep -Seconds $delay
+                    continue
+                }
+                break
+            }
+            $inTok = 0L; $caTok = 0L; $outTok = 0L; $hasUsage = $false
             foreach ($line in ($stdout -split "`r?`n")) {
                 if (-not $line) { continue }
                 try {
                     $ev = $line | ConvertFrom-Json -AsHashtable
-                    if (-not $threadId -and $ev['type'] -ceq 'thread.started' -and $ev['thread_id']) {
-                        $threadId = [string]$ev['thread_id']
-                    }
-                    if ($ev['type'] -ceq 'item.completed' -and $ev['item'] -and $ev['item']['type'] -ceq 'agent_message') {
-                        $msg = [string]$ev['item']['text']
-                    } elseif (-not $msg -and $ev['type'] -ceq 'turn.failed' -and $ev['error']) {
-                        $msg = [string]$ev['error']['message']
-                    } elseif (-not $msg -and $ev['type'] -ceq 'error' -and $ev['message']) {
-                        $msg = [string]$ev['message']
+                    if (-not $threadId -and $ev['type'] -ceq 'thread.started' -and $ev['thread_id']) { $threadId = [string]$ev['thread_id'] }
+                    if ($ev['type'] -ceq 'item.completed' -and $ev['item'] -and $ev['item']['type'] -ceq 'agent_message') { $msg = [string]$ev['item']['text'] }
+                    elseif (-not $msg -and $ev['type'] -ceq 'turn.failed' -and $ev['error']) { $msg = [string]$ev['error']['message'] }
+                    elseif (-not $msg -and $ev['type'] -ceq 'error' -and $ev['message']) { $msg = [string]$ev['message'] }
+                    if ($ev['type'] -ceq 'turn.completed' -and $ev['usage'] -is [Collections.IDictionary]) {
+                        $hasUsage = $true
+                        if ($ev['usage'].ContainsKey('input_tokens')) { $inTok += [long]$ev['usage']['input_tokens'] }
+                        if ($ev['usage'].ContainsKey('cached_input_tokens')) { $caTok += [long]$ev['usage']['cached_input_tokens'] }
+                        if ($ev['usage'].ContainsKey('output_tokens')) { $outTok += [long]$ev['usage']['output_tokens'] }
                     }
                 } catch { }
             }
+            if ($hasUsage) { $usage = @{ input_tokens = $inTok; cached_tokens = $caTok; output_tokens = $outTok } }
             if ([IO.File]::Exists($outPath) -and (Get-Item -LiteralPath $outPath).Length -gt 0) {
                 $msg = [IO.File]::ReadAllText($outPath, [Text.UTF8Encoding]::new($false))
             }
@@ -1048,8 +1365,11 @@ function Invoke-CodexRun([string] $State, [string] $Name, [string] $PromptPath) 
             name = $Name; session_id = if ($uuid -ceq '-') { '' } else { $uuid }; seq = $seq
             timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); transcript_path = $logPath
             last_assistant_message = [string]$msg; engine = 'codex'; exit_code = $rc
+            duration_ms = [long]$sw.ElapsedMilliseconds; retries = $retries
         }
+        if ($null -ne $usage) { $turn.usage = $usage }
         Write-AtomicJson $turnPath $turn
+        Append-TurnHistory $State $Name $turn
     } finally {
         if ([IO.File]::Exists($PromptPath)) { [IO.File]::Delete($PromptPath) }
         if ([IO.File]::Exists($outPath)) { [IO.File]::Delete($outPath) }
@@ -1072,9 +1392,133 @@ if ($args.Count -eq 3 -and $args[0] -ceq '--internal-stop') {
     exit 0
 }
 
+function Invoke-GeminiRun([string] $State, [string] $Name, [string] $PromptPath) {
+    $recordPath = Join-Path $State "session-$($Name.ToLowerInvariant()).json"
+    $argsPath = Join-Path $State "gemini-args-$Name.json"
+    $pidPath = Join-Path $State "gemini-pid-$Name"
+    $logPath = Join-Path $State "gemini-log-$Name.jsonl"
+    $errPath = Join-Path $State "gemini-err-$Name.log"
+    $turnPath = Join-Path $State "turn-$Name.json"
+    $rc = 0; $msg = ''; $gSid = ''; $retries = 0; $usage = $null
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $delays = Get-RetryDelays
+    try {
+        $record = Read-Record $recordPath
+        $directory = [string]$record.directory
+        $uuid = if ($record.ContainsKey('geminiSessionId')) { [string]$record.geminiSessionId } else { '-' }
+        $savedArgs = @()
+        if ([IO.File]::Exists($argsPath)) {
+            $parsed = [IO.File]::ReadAllText($argsPath) | ConvertFrom-Json
+            if ($null -ne $parsed) { $savedArgs = @($parsed | ForEach-Object { [string]$_ }) }
+        }
+        $gCmd = Get-Command gemini -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $gCmd) {
+            [IO.File]::WriteAllText($errPath, "gemini is not on PATH`n", [Text.UTF8Encoding]::new($false))
+            $rc = 127
+        } else {
+            $promptText = [IO.File]::ReadAllText($PromptPath, [Text.UTF8Encoding]::new($false))
+            $useStdin = [Text.Encoding]::UTF8.GetByteCount($promptText) -gt 65536
+            $cliArgs = [Collections.Generic.List[string]]::new()
+            if ($uuid -and $uuid -cne '-') { $cliArgs.Add('--resume'); $cliArgs.Add($uuid) }
+            $cliArgs.Add('--output-format'); $cliArgs.Add('stream-json')
+            foreach ($a in $savedArgs) { $cliArgs.Add($a) }
+            $cliArgs.Add('-p'); $cliArgs.Add($(if ($useStdin) { 'Follow the instructions on stdin.' } else { $promptText }))
+            $stdout = ''; $stderr = ''
+            while ($true) {
+                $start = [Diagnostics.ProcessStartInfo]::new($gCmd.Source)
+                $start.WorkingDirectory = $directory
+                $start.UseShellExecute = $false
+                $start.RedirectStandardInput = $true
+                $start.RedirectStandardOutput = $true
+                $start.RedirectStandardError = $true
+                $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+                $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+                foreach ($a in $cliArgs) { $start.ArgumentList.Add($a) }
+                $proc = [Diagnostics.Process]::Start($start)
+                if ($useStdin) { $proc.StandardInput.Write($promptText) }
+                $proc.StandardInput.Close()
+                $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+                $stderrTask = $proc.StandardError.ReadToEndAsync()
+                $proc.WaitForExit()
+                $rc = $proc.ExitCode
+                $stdout = $stdoutTask.GetAwaiter().GetResult()
+                $stderr = $stderrTask.GetAwaiter().GetResult()
+                [IO.File]::WriteAllText($logPath, $stdout, [Text.UTF8Encoding]::new($false))
+                [IO.File]::WriteAllText($errPath, $stderr, [Text.UTF8Encoding]::new($false))
+                $proc.Dispose()
+                if ($rc -eq 0) { break }
+                if ($retries -lt $delays.Count -and (Test-TransientError "$stderr`n$stdout")) {
+                    $delay = $delays[$retries]; $retries++
+                    [IO.File]::AppendAllText($errPath, "[merc] transient error (rc=$rc), retrying in ${delay}s (attempt $retries/$($delays.Count))`n")
+                    Start-Sleep -Seconds $delay
+                    continue
+                }
+                break
+            }
+            $sb = [Text.StringBuilder]::new(); $resMsg = ''; $errMsg = ''
+            $inTok = 0L; $caTok = 0L; $outTok = 0L; $hasUsage = $false
+            foreach ($line in ($stdout -split "`r?`n")) {
+                if (-not $line) { continue }
+                try {
+                    $ev = $line | ConvertFrom-Json -AsHashtable
+                    if (-not $gSid -and $ev['type'] -ceq 'init') {
+                        if ($ev.ContainsKey('session_id') -and $ev['session_id']) { $gSid = [string]$ev['session_id'] }
+                        elseif ($ev.ContainsKey('sessionId') -and $ev['sessionId']) { $gSid = [string]$ev['sessionId'] }
+                    }
+                    if ($ev['type'] -ceq 'message' -and ($ev['role'] -cin @('assistant', 'model')) -and $ev['content'] -is [string]) {
+                        $null = $sb.Append([string]$ev['content'])
+                    } elseif ($ev['type'] -ceq 'result') {
+                        if ($ev.ContainsKey('response') -and $ev['response'] -is [string]) { $resMsg = [string]$ev['response'] }
+                        elseif ($ev.ContainsKey('result') -and $ev['result'] -is [string]) { $resMsg = [string]$ev['result'] }
+                        $st = if ($ev.ContainsKey('stats') -and $ev['stats'] -is [Collections.IDictionary]) { $ev['stats'] } elseif ($ev.ContainsKey('usage') -and $ev['usage'] -is [Collections.IDictionary]) { $ev['usage'] } else { $null }
+                        if ($null -ne $st) {
+                            $hasUsage = $true
+                            if ($st.ContainsKey('input_tokens')) { $inTok += [long]$st['input_tokens'] } elseif ($st.ContainsKey('prompt_tokens')) { $inTok += [long]$st['prompt_tokens'] }
+                            if ($st.ContainsKey('cached_tokens')) { $caTok += [long]$st['cached_tokens'] } elseif ($st.ContainsKey('cached')) { $caTok += [long]$st['cached'] }
+                            if ($st.ContainsKey('output_tokens')) { $outTok += [long]$st['output_tokens'] } elseif ($st.ContainsKey('candidates_tokens')) { $outTok += [long]$st['candidates_tokens'] }
+                        }
+                    } elseif ($ev['type'] -ceq 'error') {
+                        if ($ev.ContainsKey('message') -and $ev['message'] -is [string]) { $errMsg = [string]$ev['message'] }
+                        elseif ($ev.ContainsKey('error') -and $ev['error'] -is [string]) { $errMsg = [string]$ev['error'] }
+                    }
+                } catch { }
+            }
+            $msg = if ($sb.Length -gt 0) { $sb.ToString() } elseif ($resMsg) { $resMsg } elseif ($errMsg) { $errMsg } else { '' }
+            if ($hasUsage) { $usage = @{ input_tokens = $inTok; cached_tokens = $caTok; output_tokens = $outTok } }
+            if (-not $msg -and $stderr) { $msg = (($stderr -split "`r?`n") | Select-Object -Last 40) -join "`n" }
+            if (-not $msg -and $rc -ne 0) { $msg = "gemini exited with status $rc" }
+            if ($gSid -and (-not $uuid -or $uuid -ceq '-')) {
+                $record.geminiSessionId = $gSid
+                Write-AtomicJson $recordPath $record
+                $uuid = $gSid
+            }
+        }
+        $seq = if ([IO.File]::Exists($turnPath)) { ([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).seq + 1 } else { 1 }
+        $turn = @{
+            name = $Name; session_id = if ($uuid -ceq '-') { '' } else { $uuid }; seq = $seq
+            timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); transcript_path = $logPath
+            last_assistant_message = [string]$msg; engine = 'gemini'; exit_code = $rc
+            duration_ms = [long]$sw.ElapsedMilliseconds; retries = $retries
+        }
+        if ($null -ne $usage) { $turn.usage = $usage }
+        Write-AtomicJson $turnPath $turn
+        Append-TurnHistory $State $Name $turn
+    } finally {
+        if ([IO.File]::Exists($PromptPath)) { [IO.File]::Delete($PromptPath) }
+        if ([IO.File]::Exists($pidPath) -and [IO.File]::ReadAllText($pidPath).Trim() -ceq [string]$PID) {
+            [IO.File]::Delete($pidPath)
+        }
+    }
+}
+
 if ($args.Count -eq 4 -and $args[0] -ceq '--internal-codex-run') {
     Assert-Name $args[2]
     Invoke-CodexRun ([string]$args[1]) ([string]$args[2]) ([string]$args[3])
+    exit 0
+}
+if ($args.Count -eq 4 -and $args[0] -ceq '--internal-gemini-run') {
+    Assert-Name $args[2]
+    Invoke-GeminiRun ([string]$args[1]) ([string]$args[2]) ([string]$args[3])
     exit 0
 }
 
@@ -1100,18 +1544,22 @@ try {
     $controller = $null
     $owner = $null
     $engineOption = $null
+    $presetOption = $null
     $stateOption = $null
     $terminalPathOption = $null
     $terminalArguments = [Collections.Generic.List[string]]::new()
-    while ($tokens.Count -gt 0 -and $tokens[0] -cin @('--owner', '--controller', '--engine', '--state-dir', '--check', '--terminal-path', '--terminal-arg')) {
+    while ($tokens.Count -gt 0 -and $tokens[0] -cin @('--owner', '--controller', '--engine', '--preset', '--state-dir', '--check', '--terminal-path', '--terminal-arg')) {
         $option = $tokens[0]; $tokens.RemoveAt(0)
         if ($option -ceq '--check') {
             if ($check) { Fail 'duplicate --check' }
             $check = $true
         } elseif ($tokens.Count -eq 0) { Fail "$option needs one value" }
         elseif ($option -ceq '--engine') {
-            if ($null -ne $engineOption -or $tokens[0] -cnotin @('claude', 'codex')) { Fail '--engine needs claude or codex' }
+            if ($null -ne $engineOption -or $tokens[0] -cnotin @('claude', 'codex', 'gemini')) { Fail '--engine needs claude, codex or gemini' }
             $engineOption = $tokens[0]; $tokens.RemoveAt(0)
+        } elseif ($option -ceq '--preset') {
+            if ($null -ne $presetOption) { Fail 'duplicate --preset' }
+            $presetOption = $tokens[0]; $tokens.RemoveAt(0); Assert-Name $presetOption
         } elseif ($option -ceq '--owner') {
             if ($null -ne $owner -or [string]::IsNullOrEmpty($tokens[0]) -or
                 $tokens[0] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') { Fail '--owner needs a valid controller ID' }
@@ -1150,17 +1598,32 @@ try {
             }
             exit 0
         }
+        'preset' {
+            Invoke-PresetCommand $tokens
+            exit 0
+        }
+        'stats' {
+            $rootDir = if ($null -ne $stateOption) { $stateOption } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'merc' } else { Join-Path $HOME '.local/state/merc' }
+            $curState = if ($null -ne $owner) { Join-Path (Join-Path $rootDir 'owners') ('owner-' + $owner.ToLowerInvariant() + '.state') } else { $rootDir }
+            Invoke-StatsCommand $rootDir $curState $owner $tokens
+            exit 0
+        }
+        'top' {
+            $rootDir = if ($null -ne $stateOption) { $stateOption } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'merc' } else { Join-Path $HOME '.local/state/merc' }
+            $curState = if ($null -ne $owner) { Join-Path (Join-Path $rootDir 'owners') ('owner-' + $owner.ToLowerInvariant() + '.state') } else { $rootDir }
+            Invoke-TopCommand $rootDir $curState $owner $tokens
+            exit 0
+        }
         { $_ -cin @('open', 'resume') } {
-            if ($tokens.Count -ge 2 -and $tokens[0] -ceq '--engine') {
-                if ($null -ne $engineOption -or $tokens[1] -cnotin @('claude', 'codex')) { Fail '--engine needs claude or codex' }
-                $engineOption = $tokens[1]; $tokens.RemoveAt(0); $tokens.RemoveAt(0)
-            }
             if ($tokens.Count -lt 1) { Fail "$action needs a name" }
         }
         'send' { if ($tokens.Count -lt 2) { Fail 'send needs name and message (or --file <path> or -)' } }
         'read' { if ($tokens.Count -lt 1) { Fail 'read needs a name' } }
+        'tail' { if ($tokens.Count -lt 1) { Fail 'tail needs a name' } }
+        'stop' { if ($tokens.Count -ne 1) { Fail 'stop needs exactly one name' } }
         'wait' { if ($tokens.Count -lt 1) { Fail 'wait needs a name' } }
-        { $_ -cin @('clear', 'close', 'view') } { if ($tokens.Count -ne 1) { Fail "$action needs exactly one name" } }
+        'close' { if ($tokens.Count -lt 1) { Fail 'close needs a name' } }
+        { $_ -cin @('clear', 'view') } { if ($tokens.Count -ne 1) { Fail "$action needs exactly one name" } }
         'compact' { if ($tokens.Count -lt 1 -or $tokens.Count -gt 2) { Fail 'compact needs name and optional one-line instructions' } }
         'msg' { if ($check) { Fail '--check is not supported for msg' } }
         'list' { if ($tokens.Count -ne 0) { Fail 'list takes no arguments' } }
@@ -1170,6 +1633,8 @@ try {
     $name = $null
     $directory = $null
     $directoryExplicit = $false
+    $worktreeBranch = $null
+    $cleanupWorktree = $false
     $sessionUuid = $null
     $previousFingerprint = $null
     $claudeArguments = @()
@@ -1177,50 +1642,80 @@ try {
     if (-not $isLaunch -and ($null -ne $terminalPathOption -or $terminalArguments.Count -gt 0)) {
         Fail 'terminal options are only valid with open/resume'
     }
-    if ($action -cnotin 'list','msg') { $name = $tokens[0]; $tokens.RemoveAt(0); Assert-Name $name }
-    $engine = $engineOption
-    if ($isLaunch) {
-        if ($action -ceq 'resume' -and $tokens.Count -gt 0 -and (Test-Uuid $tokens[0])) {
-            $sessionUuid = $tokens[0].ToLowerInvariant(); $tokens.RemoveAt(0)
+    if ($action -ceq 'close') {
+        foreach ($tok in $tokens) {
+            if ($tok -ceq '--cleanup-worktree') { $cleanupWorktree = $true }
+            elseif ($tok.StartsWith('-')) { Fail "unknown close option: $tok" }
+            elseif ($null -eq $name) { $name = $tok; Assert-Name $name }
+            else { Fail 'close takes exactly one name' }
         }
-        $directory = (Get-Location).ProviderPath
-        if ($tokens.Count -gt 0 -and $tokens[0] -cne '--') {
-            $directory = $tokens[0]; $tokens.RemoveAt(0); $directoryExplicit = $true
-        }
-        if ($tokens.Count -gt 0) {
-            if ($tokens[0] -cne '--') { Fail 'extra arguments must follow --' }
-            $tokens.RemoveAt(0)
-        }
-        $claudeArguments = @($tokens.ToArray())
-        $effectiveEngine = if ($engineOption) { $engineOption } else { 'claude' }
-        if ($effectiveEngine -ceq 'codex') {
-            foreach ($argument in $claudeArguments) {
-                if ($argument.IndexOf([char]0) -ge 0) { Fail 'Codex arguments must not contain NUL' }
-                if ($argument -cmatch '\A--(?:json|ephemeral|output-last-message|cd)(?:=|\z)' -or $argument -cmatch '\A-[^-]*[oC]') {
-                    Fail 'reserved Codex argument; merc manages --json, -o, -C and session persistence'
-                }
-            }
-        } else {
-            if (-not ($claudeArguments -cmatch '^--effort(=|$)')) {
-                $claudeArguments += @('--effort', 'medium')
-            }
-            if (-not ($claudeArguments -cmatch '^--autocompact(=|$)')) {
-                $claudeArguments += @('--autocompact', '472k')
-            }
-            foreach ($argument in $claudeArguments) {
-                if ($argument.IndexOf([char]0) -ge 0) { Fail 'Claude arguments must not contain NUL (not representable in a Windows command line)' }
-                if ($argument -cmatch '\A--settings(?:=|\z)') { Fail 'reserved Claude settings argument; merc installs a session-only StopFailure hook' }
-                if ($argument -cmatch '\A--(?:name|print|bg|background)(?:=|\z)' -or
-                    ($argument -cmatch '\A-[^-].*[np]' -or $argument -cmatch '\A-[np]')) {
-                    Fail 'reserved Claude mode/name argument; print/background and name overrides are not allowed'
-                }
-                if ($argument -cmatch '\A--(?:resume|continue|session-id|fork-session)(?:=|\z)' -or
-                    ($argument -cmatch '\A-[^-].*[rc]' -or $argument -cmatch '\A-[rc]')) {
-                    Fail 'reserved Claude session argument; merc assigns the session ID (use merc resume)'
-                }
-            }
-        }
+        if ($null -eq $name) { Fail 'close needs a name' }
+    } elseif ($action -cnotin 'list','msg') {
+        if (-not $isLaunch) { $name = $tokens[0]; $tokens.RemoveAt(0); Assert-Name $name }
     }
+    if ($isLaunch) {
+        $pos = [Collections.Generic.List[string]]::new()
+        $extraArgs = @()
+        $explicitDirOpt = $null
+        while ($tokens.Count -gt 0) {
+            $tok = $tokens[0]; $tokens.RemoveAt(0)
+            if ($tok -ceq '--') { $extraArgs = @($tokens.ToArray()); break }
+            elseif ($tok -ceq '--engine') {
+                if ($null -ne $engineOption -or $tokens.Count -eq 0 -or $tokens[0] -cnotin @('claude','codex','gemini')) { Fail '--engine needs claude, codex or gemini' }
+                $engineOption = $tokens[0]; $tokens.RemoveAt(0)
+            } elseif ($tok -ceq '--controller') {
+                if ($controller -or $tokens.Count -eq 0 -or !$tokens[0] -or $tokens[0].Length -gt 64 -or (Has-Controls $tokens[0])) { Fail 'invalid controller name' }
+                $controller = $tokens[0]; $tokens.RemoveAt(0)
+            } elseif ($tok -ceq '--dir') {
+                if ($null -ne $explicitDirOpt -or $tokens.Count -eq 0 -or !$tokens[0]) { Fail '--dir needs a directory path' }
+                $explicitDirOpt = $tokens[0]; $tokens.RemoveAt(0)
+            } elseif ($tok -ceq '--preset') {
+                if ($null -ne $presetOption -or $tokens.Count -eq 0) { Fail '--preset needs a preset name' }
+                $presetOption = $tokens[0]; $tokens.RemoveAt(0); Assert-Name $presetOption
+            } elseif ($tok -ceq '--worktree') {
+                if ($action -cne 'open') { Fail '--worktree is only supported on open' }
+                if ($null -ne $worktreeBranch -or $tokens.Count -eq 0 -or !$tokens[0]) { Fail '--worktree needs a branch name' }
+                $worktreeBranch = $tokens[0]; $tokens.RemoveAt(0)
+            } elseif ($tok.StartsWith('-')) { Fail "unknown option '$tok' before --; pass engine arguments after --" }
+            else { $pos.Add($tok) }
+        }
+        if ($pos.Count -lt 1) { Fail "$action needs a name" }
+        $name = $pos[0]; Assert-Name $name
+        $posDir = $null
+        if ($action -ceq 'resume') {
+            if ($pos.Count -eq 2) {
+                if (Test-Uuid $pos[1]) { $sessionUuid = $pos[1].ToLowerInvariant() } else { $posDir = $pos[1] }
+            } elseif ($pos.Count -eq 3) {
+                if (-not (Test-Uuid $pos[1])) { Fail 'extra arguments must follow --' }
+                $sessionUuid = $pos[1].ToLowerInvariant(); $posDir = $pos[2]
+            } elseif ($pos.Count -gt 3) { Fail 'extra arguments must follow --' }
+        } else {
+            if ($pos.Count -eq 2) { $posDir = $pos[1] }
+            elseif ($pos.Count -gt 2) { Fail 'extra arguments must follow --' }
+        }
+        if ($null -ne $explicitDirOpt -and $null -ne $posDir) { Fail 'cannot specify both --dir and positional directory' }
+        $chosenDir = if ($null -ne $explicitDirOpt) { $explicitDirOpt } else { $posDir }
+        $directory = if ($chosenDir) { $chosenDir } else { (Get-Location).ProviderPath }
+        $directoryExplicit = ($null -ne $chosenDir)
+        $presetArgs = @()
+        if ($presetOption) {
+            $pdata = Read-PresetsFile
+            if (-not $pdata.ContainsKey($presetOption)) { Fail "preset not found: $presetOption" }
+            $pentry = $pdata[$presetOption]
+            $peng = if ($pentry.ContainsKey('engine')) { [string]$pentry.engine } else { 'claude' }
+            if ($engineOption -and $engineOption -cne $peng) { Fail "preset '$presetOption' uses engine '$peng', not '$engineOption'" }
+            $engineOption = $peng
+            if ($pentry.ContainsKey('args')) { $presetArgs = @($pentry.args | ForEach-Object { [string]$_ }) }
+        }
+        $claudeArguments = @($presetArgs) + @($extraArgs)
+        $effectiveEngine = if ($engineOption) { $engineOption } else { 'claude' }
+        if ($effectiveEngine -ceq 'claude') {
+            if (-not ($claudeArguments -cmatch '^--effort(=|$)')) { $claudeArguments += @('--effort', 'medium') }
+            if (-not ($claudeArguments -cmatch '^--autocompact(=|$)')) { $claudeArguments += @('--autocompact', '472k') }
+        }
+        Assert-EngineArgs $effectiveEngine $claudeArguments
+    }
+    $engine = $engineOption
     if ($action -ceq 'compact' -and $tokens.Count -gt 0) {
         $instructions = $tokens[0]
         if (Has-Controls $instructions) { Fail 'compact instructions must be one line without control characters' }
@@ -1283,10 +1778,11 @@ try {
             $record = Read-Record $file.FullName -SkipMissing
             if ($null -eq $record) { continue }
             $recEngine = if ($record.ContainsKey('engine') -and $record.engine) { [string]$record.engine } else { 'claude' }
-            if ($recEngine -ceq 'codex') {
-                $status = if (Test-CodexPidAlive $state $record.name) { 'running' } else { 'open' }
-                $tid = if ($record.ContainsKey('codexThreadId') -and $record.codexThreadId) { $record.codexThreadId } else { '-' }
-                Write-Output "$($record.name)`t$status`tcodex`t$tid`t$($record.directory)`tcodex"
+            if ($recEngine -cin @('codex', 'gemini')) {
+                $status = if (Test-DetachedPidAlive $state $recEngine $record.name) { 'running' } else { 'open' }
+                $idKey = if ($recEngine -ceq 'gemini') { 'geminiSessionId' } else { 'codexThreadId' }
+                $tid = if ($record.ContainsKey($idKey) -and $record[$idKey]) { $record[$idKey] } else { '-' }
+                Write-Output "$($record.name)`t$status`t$recEngine`t$tid`t$($record.directory)`t$recEngine"
                 continue
             }
             $status = 'unverified'
@@ -1305,6 +1801,62 @@ try {
         exit 0
     }
     if ($isLaunch) {
+        $targetLaunchEngine = if ($engineOption) { $engineOption } else { 'claude' }
+        if ($action -ceq 'resume' -and [IO.File]::Exists($recordPath) -and -not $engineOption) {
+            $tmpRec = Read-Record $recordPath
+            if ($tmpRec.ContainsKey('engine') -and $tmpRec.engine) { $targetLaunchEngine = [string]$tmpRec.engine }
+        }
+        if ($targetLaunchEngine -cin @('codex', 'gemini')) {
+            if (Has-Controls $directory) { Fail 'directory must not contain control characters' }
+            if ([string]::IsNullOrEmpty($directory) -or -not (Test-Path -LiteralPath $directory -PathType Container)) { Fail "directory does not exist: $directory" }
+            $directory = Get-CanonicalDirectory (Resolve-Path -LiteralPath $directory).ProviderPath
+            $cliCmd = Get-Command $targetLaunchEngine -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $cliCmd) { Fail "$targetLaunchEngine is not on PATH as an executable application" }
+            if ($check) { Write-Output "Checked $action $name`t$directory`t$targetLaunchEngine (no state created)"; exit 0 }
+            foreach ($stateDirectory in $stateDirectories) {
+                if (-not [IO.Directory]::Exists($stateDirectory)) { New-PrivateDirectory $stateDirectory }
+            }
+            if ($worktreeBranch) {
+                $null = & git check-ref-format --branch $worktreeBranch 2>$null
+                if ($LASTEXITCODE -ne 0) { Fail "invalid git branch name: $worktreeBranch" }
+                $repoRoot = (& git -C $directory rev-parse --show-toplevel 2>$null | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0 -or -not $repoRoot) { Fail "directory is not inside a git repository: $directory" }
+                $wtRoot = if ($env:MERC_WORKTREE_ROOT) { $env:MERC_WORKTREE_ROOT } else { Join-Path $state 'worktrees' }
+                if (-not [IO.Directory]::Exists($wtRoot)) { New-Item -ItemType Directory -Path $wtRoot -Force | Out-Null }
+                $wtPath = Join-Path $wtRoot $name
+                if (Test-Path -LiteralPath $wtPath) { Fail "worktree path already exists: $wtPath" }
+                $null = & git -C $repoRoot show-ref --verify --quiet "refs/heads/$worktreeBranch" 2>$null
+                if ($LASTEXITCODE -eq 0) { & git -C $repoRoot worktree add $wtPath $worktreeBranch | Out-Null }
+                else { & git -C $repoRoot worktree add -b $worktreeBranch $wtPath | Out-Null }
+                if ($LASTEXITCODE -ne 0) { Fail "failed to create git worktree at $wtPath" }
+                Write-AtomicJson (Join-Path $state "worktree-$name.json") @{ repo = $repoRoot; path = $wtPath; branch = $worktreeBranch }
+                $directory = Get-CanonicalDirectory (Resolve-Path -LiteralPath $wtPath).ProviderPath
+            }
+            $idKey = if ($targetLaunchEngine -ceq 'gemini') { 'geminiSessionId' } else { 'codexThreadId' }
+            if ($action -ceq 'resume' -and [string]::IsNullOrEmpty($sessionUuid)) {
+                $existing = Read-Record $recordPath
+                if ($existing.ContainsKey($idKey)) { $sessionUuid = [string]$existing[$idKey] }
+            }
+            if ($action -ceq 'resume' -and ([string]::IsNullOrEmpty($sessionUuid) -or $sessionUuid -ceq '-')) {
+                Fail "no $targetLaunchEngine session recorded for '$name'; pass the session ID to adopt one"
+            }
+            $tid = if ($action -ceq 'resume') { $sessionUuid } else { '-' }
+            $argsPath = Join-Path $state "$targetLaunchEngine-args-$name.json"
+            Write-AtomicJson $argsPath $claudeArguments
+            if ($controller) {
+                $pool = "& '" + $selfPath.Replace("'", "''") + "' --state-dir '" + $stateDirectories[0].Replace("'", "''") + "' --owner $owner msg"
+                $target = "--from $name --to '" + $controller.Replace("'", "''") + "'"
+                $engLabel = if ($targetLaunchEngine -ceq 'gemini') { 'Gemini' } else { 'Codex' }
+                $prompt = "你是主控会话「$controller」派出的 $engLabel 工作会话。中途提问或请主控拍板用 $pool ask $target '...'，发进展用 $pool post $target '...'，最终仍把结论写进回复结束本轮。"
+                [IO.File]::WriteAllText((Join-Path $state "controller-$name.md"), $prompt, [Text.UTF8Encoding]::new($false))
+            }
+            $record = @{ version = 1; name = $name; directory = $directory; engine = $targetLaunchEngine }
+            $record[$idKey] = $tid
+            Write-AtomicJson $recordPath $record
+            $verb = if ($action -ceq 'resume') { 'Resumed' } else { 'Opened' }
+            Write-Output "$verb $name`t$targetLaunchEngine`t$tid`t$directory`t$targetLaunchEngine"
+            exit 0
+        }
         $previousFingerprint = Get-RecordFingerprint $recordPath
         if ($null -ne $previousFingerprint) {
             $oldRecord = Read-Record $recordPath
@@ -1441,40 +1993,10 @@ try {
         Write-Output "$verb $name`t$($record.processId)`t$sessionUuid`t$directory"
         exit 0
     }
-        if ($isLaunch -and $engineOption -ceq 'codex') {
-            if (Has-Controls $directory) { Fail 'directory must not contain control characters' }
-            if ([string]::IsNullOrEmpty($directory) -or -not (Test-Path -LiteralPath $directory -PathType Container)) { Fail "directory does not exist: $directory" }
-            $directory = Get-CanonicalDirectory (Resolve-Path -LiteralPath $directory).ProviderPath
-            $codexCmd = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -eq $codexCmd) { Fail 'codex is not on PATH as an executable application' }
-            if ($check) { Write-Output "Checked $action $name`t$directory`tcodex (no state created)"; exit 0 }
-            foreach ($stateDirectory in $stateDirectories) {
-                if (-not [IO.Directory]::Exists($stateDirectory)) { New-PrivateDirectory $stateDirectory }
-            }
-            if ($action -ceq 'resume' -and [string]::IsNullOrEmpty($sessionUuid)) {
-                $existing = Read-Record $recordPath
-                if ($existing.ContainsKey('codexThreadId')) { $sessionUuid = [string]$existing.codexThreadId }
-            }
-            if ($action -ceq 'resume' -and ([string]::IsNullOrEmpty($sessionUuid) -or $sessionUuid -ceq '-')) {
-                Fail "no Codex thread recorded for '$name'; pass the thread UUID to adopt one"
-            }
-            $tid = if ($action -ceq 'resume') { $sessionUuid.ToLowerInvariant() } else { '-' }
-            $argsPath = Join-Path $state "codex-args-$name.json"
-            Write-AtomicJson $argsPath $claudeArguments
-            if ($controller) {
-                $pool = "& '" + $selfPath.Replace("'", "''") + "' --state-dir '" + $stateDirectories[0].Replace("'", "''") + "' --owner $owner msg"
-                $target = "--from $name --to '" + $controller.Replace("'", "''") + "'"
-                $prompt = "你是主控会话「$controller」派出的 Codex 工作会话。中途提问或请主控拍板用 $pool ask $target '...'，发进展用 $pool post $target '...'，最终仍把结论写进回复结束本轮。"
-                [IO.File]::WriteAllText((Join-Path $state "controller-$name.md"), $prompt, [Text.UTF8Encoding]::new($false))
-            }
-            $record = @{ version = 1; name = $name; directory = $directory; engine = 'codex'; codexThreadId = $tid }
-            Write-AtomicJson $recordPath $record
-            $verb = if ($action -ceq 'resume') { 'Resumed' } else { 'Opened' }
-            Write-Output "$verb $name`tcodex`t$tid`t$directory`tcodex"
-            exit 0
-        }
-        $record = Read-Record $recordPath
+    $record = Read-Record $recordPath
     $recordEngine = if ($record.ContainsKey('engine') -and $record.engine) { [string]$record.engine } else { 'claude' }
+    $isDetached = $recordEngine -cin @('codex', 'gemini')
+    $wtPathMeta = Join-Path $state "worktree-$name.json"
     if ($action -ceq 'read') {
         $wantPane = $false; $wantJson = $false
         foreach ($tok in $tokens) {
@@ -1482,8 +2004,8 @@ try {
             elseif ($tok -ceq '--json') { $wantJson = $true }
             else { Fail "unknown read option: $tok" }
         }
-        if ($wantPane -and $recordEngine -ceq 'codex') {
-            $lp = Join-Path $state "codex-log-$name.jsonl"; $ep = Join-Path $state "codex-err-$name.log"
+        if ($wantPane -and $isDetached) {
+            $lp = Join-Path $state "$recordEngine-log-$name.jsonl"; $ep = Join-Path $state "$recordEngine-err-$name.log"
             if ([IO.File]::Exists($lp)) { Get-Content -LiteralPath $lp -Tail 100 }
             if ([IO.File]::Exists($ep)) { Get-Content -LiteralPath $ep -Tail 40 }
             exit 0
@@ -1492,6 +2014,51 @@ try {
         if (-not [IO.File]::Exists($turnPath)) { Fail "no completed turn recorded for '$name'" }
         if ($wantJson) { [IO.File]::ReadAllText($turnPath) }
         else { ([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).last_assistant_message }
+        exit 0
+    }
+    if ($action -ceq 'tail') {
+        $tailLines = 40; $follow = $false; $ti = 0
+        while ($ti -lt $tokens.Count) {
+            if ($tokens[$ti] -cin @('-f', '--follow')) { $follow = $true; $ti++ }
+            elseif ($tokens[$ti] -ceq '-n' -and $ti + 1 -lt $tokens.Count -and $tokens[$ti + 1] -match '^[0-9]+$') { $tailLines = [int]$tokens[$ti + 1]; $ti += 2 }
+            else { Fail "unknown tail option: $($tokens[$ti])" }
+        }
+        if ($null -ne $lock) { $lock.Dispose(); $lock = $null }
+        if (-not $isDetached) { Fail 'tail on Windows is currently supported for codex and gemini engines' }
+        $lp = Join-Path $state "$recordEngine-log-$name.jsonl"; $ep = Join-Path $state "$recordEngine-err-$name.log"
+        $seen = 0
+        if ([IO.File]::Exists($lp)) {
+            $allLines = @([IO.File]::ReadAllLines($lp))
+            $allLines | Select-Object -Last $tailLines | ForEach-Object { Write-Output $_ }
+            $seen = $allLines.Count
+        }
+        if ([IO.File]::Exists($ep)) { Get-Content -LiteralPath $ep -Tail 20 | ForEach-Object { Write-Output "[stderr] $_" } }
+        if ($follow) {
+            while (Test-DetachedPidAlive $state $recordEngine $name) {
+                Start-Sleep -Milliseconds 500
+                if ([IO.File]::Exists($lp)) {
+                    $allLines = @([IO.File]::ReadAllLines($lp))
+                    if ($allLines.Count -gt $seen) {
+                        $allLines[$seen..($allLines.Count - 1)] | ForEach-Object { Write-Output $_ }
+                        $seen = $allLines.Count
+                    }
+                }
+            }
+        }
+        exit 0
+    }
+    if ($action -ceq 'stop') {
+        if (-not $isDetached) { Fail 'stop on Windows is currently supported for codex and gemini engines' }
+        $pidFile = Join-Path $state "$recordEngine-pid-$name"
+        if (Test-DetachedPidAlive $state $recordEngine $name) {
+            $pidRaw = [IO.File]::ReadAllText($pidFile).Trim()
+            try { $p = [Diagnostics.Process]::GetProcessById([int]$pidRaw); try { $p.Kill($true); $null = $p.WaitForExit(3000) } finally { $p.Dispose() } } catch { }
+            if ([IO.File]::Exists($pidFile)) { [IO.File]::Delete($pidFile) }
+            Write-Output "stopped active $recordEngine turn for $name (session preserved)"
+        } else {
+            if ([IO.File]::Exists($pidFile)) { [IO.File]::Delete($pidFile) }
+            Write-Output "no active turn for $name"
+        }
         exit 0
     }
     if ($action -ceq 'wait') {
@@ -1519,7 +2086,7 @@ try {
                     exit 0
                 }
             }
-            if ($recordEngine -ceq 'codex' -and -not (Test-CodexPidAlive $state $name)) {
+            if ($isDetached -and -not (Test-DetachedPidAlive $state $recordEngine $name)) {
                 if ([IO.File]::Exists($turnPath) -and [long]([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).seq -gt $afterSeq) {
                     if ($wantJson) { [IO.File]::ReadAllText($turnPath) } else { ([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).last_assistant_message }
                     exit 0
@@ -1533,39 +2100,61 @@ try {
             Start-Sleep -Milliseconds 500
         }
     }
-    if ($recordEngine -ceq 'codex') {
-        if ($action -ceq 'close') {
-            if (Test-CodexPidAlive $state $name) {
-                $pidRaw = [IO.File]::ReadAllText((Join-Path $state "codex-pid-$name")).Trim()
-                try { $p = [Diagnostics.Process]::GetProcessById([int]$pidRaw); try { $p.Kill($false); $null = $p.WaitForExit(3000) } finally { $p.Dispose() } } catch { }
+    $wtRepo = ''; $wtDir = ''; $wtBr = ''
+    if ($action -ceq 'close') {
+        if ($cleanupWorktree) {
+            if (-not [IO.File]::Exists($wtPathMeta)) { Fail "no managed worktree recorded for '$name'" }
+            $wm = [IO.File]::ReadAllText($wtPathMeta) | ConvertFrom-Json -AsHashtable
+            $wtRepo = [string]$wm.repo; $wtDir = [string]$wm.path; $wtBr = [string]$wm.branch
+            if ($wtDir -and [IO.Directory]::Exists($wtDir)) {
+                $dirty = (& git -C $wtDir status --porcelain 2>$null | Out-String).Trim()
+                if ($dirty) { Fail "worktree at $wtDir has uncommitted changes; commit/stash or close without --cleanup-worktree" }
             }
-            foreach ($f in @("session-$($name.ToLowerInvariant()).json", "turn-$name.json", "sent-$name.seq", "controller-$name.md", "codex-args-$name.json", "codex-pid-$name", "codex-log-$name.jsonl", "codex-err-$name.log", "codex-out-$name.txt")) {
+        } elseif ([IO.File]::Exists($wtPathMeta)) {
+            $wm = [IO.File]::ReadAllText($wtPathMeta) | ConvertFrom-Json -AsHashtable
+            $wtDir = [string]$wm.path; $wtBr = [string]$wm.branch
+        }
+    }
+    if ($isDetached) {
+        $idKey = if ($recordEngine -ceq 'gemini') { 'geminiSessionId' } else { 'codexThreadId' }
+        if ($action -ceq 'close') {
+            if (Test-DetachedPidAlive $state $recordEngine $name) {
+                $pidRaw = [IO.File]::ReadAllText((Join-Path $state "$recordEngine-pid-$name")).Trim()
+                try { $p = [Diagnostics.Process]::GetProcessById([int]$pidRaw); try { $p.Kill($true); $null = $p.WaitForExit(3000) } finally { $p.Dispose() } } catch { }
+            }
+            foreach ($f in @("session-$($name.ToLowerInvariant()).json", "turn-$name.json", "turns-$name.jsonl", "sent-$name.seq", "controller-$name.md", "$recordEngine-args-$name.json", "$recordEngine-pid-$name", "$recordEngine-log-$name.jsonl", "$recordEngine-err-$name.log", "$recordEngine-out-$name.txt", "worktree-$name.json")) {
                 $fp = Join-Path $state $f
                 if ([IO.File]::Exists($fp)) { [IO.File]::Delete($fp) }
+            }
+            if ($cleanupWorktree -and $wtRepo -and $wtDir) {
+                if ([IO.Directory]::Exists($wtDir)) { & git -C $wtRepo worktree remove $wtDir | Out-Null }
+                Write-Output "Removed clean worktree $wtDir"
+            } elseif ($wtDir) {
+                Write-Output "Worktree kept at $wtDir (branch $wtBr)"
             }
             Write-Output "close submitted for $name"; exit 0
         }
         if ($action -ceq 'compact') { Fail 'compact is only supported for claude engine' }
         if ($action -ceq 'view') { Fail 'view is only supported for claude engine' }
         if ($action -ceq 'clear') {
-            if (Test-CodexPidAlive $state $name) { Fail "'$name' is currently running a codex turn; wait or close first" }
-            $record.codexThreadId = '-'
+            if (Test-DetachedPidAlive $state $recordEngine $name) { Fail "'$name' is currently running a $recordEngine turn; wait, stop or close first" }
+            $record[$idKey] = '-'
             Write-AtomicJson $recordPath $record
             Write-Output "clear submitted for $name"; exit 0
         }
         if ($action -ceq 'send') {
-            if (Test-CodexPidAlive $state $name) { Fail "'$name' is currently running a codex turn; wait for it before sending again" }
+            if (Test-DetachedPidAlive $state $recordEngine $name) { Fail "'$name' is currently running a $recordEngine turn; wait or stop it before sending again" }
             if ($tokens[0] -ceq '--file' -and $tokens.Count -eq 2) { $bodyText = [IO.File]::ReadAllText($tokens[1], [Text.UTF8Encoding]::new($false)) }
             elseif ($tokens[0] -ceq '-' -and $tokens.Count -eq 1) { $bodyText = [Console]::In.ReadToEnd() }
             elseif ($tokens.Count -eq 1) { $bodyText = [string]$tokens[0] }
             else { Fail 'send accepts exactly one message argument (or --file <path> or -)' }
             if (-not $bodyText) { Fail 'send message is empty' }
             $ctrlPath = Join-Path $state "controller-$name.md"
-            $tidNow = if ($record.ContainsKey('codexThreadId')) { [string]$record.codexThreadId } else { '-' }
+            $tidNow = if ($record.ContainsKey($idKey)) { [string]$record[$idKey] } else { '-' }
             if (($tidNow -ceq '-' -or -not $tidNow) -and [IO.File]::Exists($ctrlPath)) {
                 $bodyText = [IO.File]::ReadAllText($ctrlPath, [Text.UTF8Encoding]::new($false)) + "`n`n" + $bodyText
             }
-            $promptPath = Join-Path $state "codex-prompt-$name.$PID"
+            $promptPath = Join-Path $state "$recordEngine-prompt-$name.$PID"
             [IO.File]::WriteAllText($promptPath, $bodyText, [Text.UTF8Encoding]::new($false))
             $turnPath = Join-Path $state "turn-$name.json"
             $afterSeq = if ([IO.File]::Exists($turnPath)) { [long]([IO.File]::ReadAllText($turnPath) | ConvertFrom-Json).seq } else { 0 }
@@ -1574,9 +2163,9 @@ try {
             $pwsh = Join-Path $PSHOME 'pwsh.exe'
             $bgStart = [Diagnostics.ProcessStartInfo]::new($pwsh)
             $bgStart.UseShellExecute = $false; $bgStart.CreateNoWindow = $true
-            foreach ($ba in @('-NoProfile', '-File', $selfPath, '--internal-codex-run', $state, $name, $promptPath)) { $bgStart.ArgumentList.Add($ba) }
+            foreach ($ba in @('-NoProfile', '-File', $selfPath, "--internal-$recordEngine-run", $state, $name, $promptPath)) { $bgStart.ArgumentList.Add($ba) }
             $bg = [Diagnostics.Process]::Start($bgStart)
-            [IO.File]::WriteAllText((Join-Path $state "codex-pid-$name"), "$($bg.Id)`n", [Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText((Join-Path $state "$recordEngine-pid-$name"), "$($bg.Id)`n", [Text.UTF8Encoding]::new($false))
             $bg.Dispose()
             Write-Output "send submitted for $name (after_seq=$afterSeq)"; exit 0
         }

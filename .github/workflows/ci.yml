@@ -14,10 +14,21 @@ jobs:
       - run: python3 tests/ownership.py
       - run: python3 tests/msg.py
       - run: python3 tests/codex.py
+      - run: python3 tests/v030.py
       - run: bash tests/install.bash
       - shell: pwsh
         run: |
           $env:CLAUDE_CONFIG_DIR = $env:RUNNER_TEMP
+          $env:MERC_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'merc-cfg'
+          $env:HOME = Join-Path $env:RUNNER_TEMP 'merc-home'
+          New-Item -ItemType Directory -Path $env:HOME -Force | Out-Null
           if ((./merc.ps1 version) -ne 'dev') { throw 'Wrong version' }
+          ./merc.ps1 help | Out-Null
           ./merc.ps1 skill install
           if (!(Test-Path "$env:RUNNER_TEMP/skills/merc/SKILL.md")) { throw 'Missing skill' }
+          ./merc.ps1 preset set ci-codex --engine codex -- -m test-model
+          if (-not ((./merc.ps1 preset list) -match 'ci-codex\tcodex')) { throw 'Preset list failed' }
+          ./merc.ps1 preset rm ci-codex
+          $stats = ./merc.ps1 stats --json | ConvertFrom-Json
+          if ($stats.totals.turns -ne 0) { throw 'Unexpected stats turns' }
+          ./merc.ps1 top --once | Out-Null
