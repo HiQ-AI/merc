@@ -26,9 +26,11 @@ jobs:
           ./merc.ps1 help | Out-Null
           ./merc.ps1 skill install
           if (!(Test-Path "$env:RUNNER_TEMP/skills/merc/SKILL.md")) { throw 'Missing skill' }
-          ./merc.ps1 preset set ci-codex --engine codex -- -m test-model
+          ./merc.ps1 preset set ci-codex --engine codex '--' -m test-model
+          if ($LASTEXITCODE -ne 0) { throw 'Preset set failed' }
           if (-not ((./merc.ps1 preset list) -match 'ci-codex\tcodex')) { throw 'Preset list failed' }
           ./merc.ps1 preset rm ci-codex
+          if ($LASTEXITCODE -ne 0) { throw 'Preset rm failed' }
           $stats = ./merc.ps1 stats --json | ConvertFrom-Json
           if ($stats.totals.turns -ne 0) { throw 'Unexpected stats turns' }
           ./merc.ps1 top --once | Out-Null
