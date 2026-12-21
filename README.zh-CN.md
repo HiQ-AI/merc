@@ -1,6 +1,6 @@
 # Merc
 
-从另一个 Agent 或终端统一调度多个跨仓库、跨 worktree 的本地 Claude Code 与 Codex CLI 会话，并通过共享消息板收发进度与中途拍板。
+从另一个 Agent 或终端统一调度多个跨仓库、跨 worktree 的本地 Claude Code、Codex CLI 与 Gemini CLI 会话，提供共享消息板、终端实时看板与 Token/耗时统计。
 
 [English](README.md)
 
@@ -17,7 +17,9 @@
 
 ## 主要功能
 
-- 在可信项目中启动具名 Claude Code 或 Codex CLI 会话（`--engine claude|codex`），重启后可继续原来的对话。
+- 支持 `--engine claude|codex|gemini` 三引擎、可复用 `--preset` 启动预设与宽松参数顺序。
+- 内置 `--worktree <branch>` / `close --cleanup-worktree` 隔离管理，并行开发无需手管 worktree。
+- 提供 `merc tail` 实时进度、`merc stop` 中断当前轮保留上下文、瞬时错误自动重试、`msg watch --all` 一键盯全组、`merc top` 零 token 终端看板与 `merc stats` 成本统计。
 - 按主控分组，各主控只列出和管理自己的会话。
 - 在本地共享消息板上同步进度、提问和等待回复。
 
@@ -62,16 +64,27 @@ merc --owner "$owner" close worker-a
 
 需要随时切进终端查看时，执行 `tmux -L merc attach -t worker-a`。
 
-也可以在同一个 owner 命名空间和消息板上启动 Codex CLI 会话（`workspace-write` 模式下需附加 `--add-dir "$HOME/.local/state/merc"` 以允许写入 `messages.jsonl`；Windows 下使用 `--add-dir "$env:LOCALAPPDATA\merc"`）：
+也可以保存启动预设，并在隔离的 git worktree 中启动 Codex CLI 会话（`workspace-write` 模式下附加 `--add-dir "$HOME/.local/state/merc"` 以允许写入 `messages.jsonl`；Windows 下使用 `--add-dir "$env:LOCALAPPDATA\merc"`）：
 
 ```sh
-merc --owner "$owner" --controller lead open --engine codex codex-a /path/to/repo -- \
-  --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+merc preset set codex-dev --engine codex -- --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+
+# 宽松参数顺序：--preset/--controller/--worktree/--dir 可在 -- 前任意位置传递
+merc --owner "$owner" open codex-a --preset codex-dev --controller lead --worktree feat/demo --dir /path/to/repo
 merc --owner "$owner" send codex-a "Summarize README.md and ask before editing"
-merc --owner "$owner" msg watch --for lead --after 0 --worker codex-a:0
+
+# 一键盯全组、实时看进度、中断当前轮、终端看板与 Token 统计
+merc --owner "$owner" msg watch --for lead --all
+merc --owner "$owner" tail codex-a -f
+merc --owner "$owner" stop codex-a
+merc --owner "$owner" top
+merc --owner "$owner" stats
+
+# 仅在 worktree 无未提交改动时自动清理
+merc --owner "$owner" close codex-a --cleanup-worktree
 ```
 
-Codex 会话以分离轮次方式运行 `codex exec --json` / `codex exec resume --json`，执行期间 `merc list` 的 `STATE` 为 `running`（`compact` 仅支持 Claude）。保留参数：`--json`、`-o`/`--output-last-message`、`-C`/`--cd`、`--ephemeral`。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
+同时支持 Gemini CLI（`--engine gemini`，底层调用 `gemini --output-format stream-json` / `--resume`）。分离引擎（`codex`、`gemini`）默认自动重试瞬时网络/5xx 错误（`MERC_RETRY_DELAYS`，默认 `"30 60 120"`），执行期间 `merc list` 的 `STATE` 为 `running`（`compact` 仅支持 Claude）。保留参数：Codex `--json`、`-o`/`--output-last-message`、`-C`/`--cd`、`--ephemeral`；Gemini `--output-format`、`-o`、`-p`/`--prompt`、`-r`/`--resume`。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
 
 ## 与 AI Agent 配合使用
 

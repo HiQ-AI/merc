@@ -1,6 +1,6 @@
 # Merc
 
-Orchestrate long-lived local Claude Code and Codex CLI workers across repositories and worktrees from another agent or terminal, with a shared message board.
+Orchestrate long-lived local Claude Code, Codex CLI and Gemini CLI workers across repositories and worktrees from another agent or terminal, with a shared message board, terminal dashboard, and usage stats.
 
 [简体中文](README.zh-CN.md)
 
@@ -17,7 +17,9 @@ Orchestrate long-lived local Claude Code and Codex CLI workers across repositori
 
 ## Highlights
 
-- Start named Claude Code or Codex CLI workers (`--engine claude|codex`) in trusted projects and resume their conversations across restarts.
+- Start named Claude Code, Codex CLI, or Gemini CLI workers (`--engine claude|codex|gemini`) with reusable `--preset` profiles and flexible flag ordering.
+- Isolate parallel tasks with built-in `--worktree <branch>` / `close --cleanup-worktree` management.
+- Monitor progress with `merc tail`, interrupt turns safely with `merc stop`, auto-retry transient failures, watch all workers with `msg watch --all`, inspect the live `merc top` dashboard, and track cost/latency with `merc stats`.
 - Group workers by controller so each controller lists and manages its own sessions.
 - Post updates, ask questions and wait for replies on a shared local message board.
 
@@ -62,16 +64,27 @@ merc --owner "$owner" close worker-a
 
 Attach visually at any time with `tmux -L merc attach -t worker-a`.
 
-To run a Codex CLI worker on the same owner namespace and message board (add `--add-dir "$HOME/.local/state/merc"` under `workspace-write` so `merc msg` can append to `messages.jsonl`; on Windows use `--add-dir "$env:LOCALAPPDATA\merc"`):
+Save a reusable preset and run a Codex CLI worker in an isolated git worktree (add `--add-dir "$HOME/.local/state/merc"` under `workspace-write` so `merc msg` can append to `messages.jsonl`; on Windows use `--add-dir "$env:LOCALAPPDATA\merc"`):
 
 ```sh
-merc --owner "$owner" --controller lead open --engine codex codex-a /path/to/repo -- \
-  --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+merc preset set codex-dev --engine codex -- --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
+
+# Flexible flags: --preset/--controller/--worktree/--dir work in any order before --
+merc --owner "$owner" open codex-a --preset codex-dev --controller lead --worktree feat/demo --dir /path/to/repo
 merc --owner "$owner" send codex-a "Summarize README.md and ask before editing"
-merc --owner "$owner" msg watch --for lead --after 0 --worker codex-a:0
+
+# Watch the whole owner namespace, stream live progress, interrupt, or inspect dashboard & stats
+merc --owner "$owner" msg watch --for lead --all
+merc --owner "$owner" tail codex-a -f
+merc --owner "$owner" stop codex-a
+merc --owner "$owner" top
+merc --owner "$owner" stats
+
+# Clean up only if the worktree has no uncommitted changes
+merc --owner "$owner" close codex-a --cleanup-worktree
 ```
 
-Codex workers run detached turns via `codex exec --json` / `codex exec resume --json` and report `running` in `merc list` while a turn is in flight (`compact` is Claude-only). Reserved Codex flags: `--json`, `-o`/`--output-last-message`, `-C`/`--cd`, `--ephemeral`. On Windows, start with `merc help`. See the [manual](docs/manual).
+Gemini CLI is also supported via `--engine gemini` (`gemini --output-format stream-json` / `--resume`). Detached engines (`codex`, `gemini`) auto-retry transient network/5xx errors (`MERC_RETRY_DELAYS`, default `"30 60 120"`), report `running` in `merc list`, and reject `compact` (Claude-only). Reserved flags: Codex `--json`, `-o`/`--output-last-message`, `-C`/`--cd`, `--ephemeral`; Gemini `--output-format`, `-o`, `-p`/`--prompt`, `-r`/`--resume`. On Windows, start with `merc help`. See the [manual](docs/manual).
 
 ## Use with AI Agents
 
