@@ -20,6 +20,7 @@
 - 支持 `--engine claude|codex|gemini` 三引擎、可复用 `--preset` 启动预设与宽松参数顺序。
 - 内置 `--worktree <branch>` / `close --cleanup-worktree` 隔离管理，并行开发无需手管 worktree。
 - 提供 `merc tail` 实时进度、`merc stop` 中断当前轮保留上下文、瞬时错误自动重试、`msg watch --all` 一键盯全组、`merc top` 零 token 终端看板与 `merc stats` 成本统计。
+- 提供本机级主控系统总线 `merc bus`（`register`、`peers`、`watch`、`post`/`ask`/`reply`），跨项目、跨宿主（Antigravity、Claude Code、Codex、Cursor）直连主控会话。
 - 按主控分组，各主控只列出和管理自己的会话。
 - 在本地共享消息板上同步进度、提问和等待回复。
 
@@ -85,6 +86,29 @@ merc --owner "$owner" close codex-a --cleanup-worktree
 ```
 
 同时支持 Gemini CLI（`--engine gemini`，底层调用 `gemini --output-format stream-json` / `--resume`）。分离引擎（`codex`、`gemini`）默认自动重试瞬时网络/5xx 错误（`MERC_RETRY_DELAYS`，默认 `"30 60 120"`），执行期间 `merc list` 的 `STATE` 为 `running`（`compact` 仅支持 Claude）。保留参数：Codex `--json`、`-o`/`--output-last-message`、`-C`/`--cd`、`--ephemeral`；Gemini `--output-format`、`-o`、`-p`/`--prompt`、`-r`/`--resume`。Windows 用户运行 `merc help`，详见[手册](docs/manual)。
+
+## 主控间系统总线（`merc bus`）
+
+`merc msg`（带 `--owner`）用于**主控 ↔ 自己小弟**的私域通讯；`merc bus`（不带 `--owner`）是本机级**主控 ↔ 主控**系统总线，存放在 `~/.local/state/merc/bus/`（Windows 为 `%LOCALAPPDATA%\merc\bus\`），零额外 LLM token 打通不同项目或不同宿主（例如 Antigravity 跨项目会话 ↔ Claude Code ↔ Codex ↔ Cursor）：
+
+```sh
+# 1. 各主控上线登记并挂后台监听（watch 在线时 peers 状态为 online）
+merc bus register atuo --project /path/to/workspace --role "指挥官（平台与发版）" --host antigravity
+merc bus watch --for atuo --after 0
+
+# 2. 查看本机在线主控（跨框架版 ListAgents）
+merc bus peers
+
+# 3. 跨主控直连发消息（非阻塞 post，或阻塞 ask/reply）
+merc bus post --from atuo --to relic-lead "请同步 #937 进展"
+merc bus ask --from atuo --to relic-lead --timeout 300 "可以发版了吗？"
+merc bus reply --from relic-lead --to-msg <msg_id> "已就绪"
+```
+
+## 设计取舍
+
+- **不做小弟间自由对话的 Swarm**：工作会话只向所属主控汇报（`merc msg`）。小弟自由互聊容易乒乓死循环烧 token、私下改契约导致主控失控、排障时间线割裂；仅靠 `SKILL.md` 写“不要轻易使用”并不能可靠约束模型（一旦提供自由互聊入口，模型遇到复杂任务仍倾向把协作下放给小弟互聊）。跨项目协作应通过 `merc bus` 在主控层完成。
+- **主控直调 CLI，不包 LLM 薄壳子代理**：在 `gemini-3.5-flash-lite` 上实测「只调 `merc`、原文透传」的薄壳子代理，单步固定携带 ~30.5K prompt/cache tokens（零试错单轮也要 ~275K–335K，实测通过组 550K、死循环组 2.32M）、增加 25s+ 调度延迟且出错时出现 20 次越界读源码。由主控直接调用 `merc` 为零转发开销。
 
 ## 与 AI Agent 配合使用
 
