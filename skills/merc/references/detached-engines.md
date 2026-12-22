@@ -66,3 +66,5 @@ merc --owner <id> stats [--json] [--all-owners]
 ```
 
 On `msg watch`, advance the message cursor from `messages[].seq` and each worker cursor separately from `events[].seq`. Timeouts exit with status `124`.
+
+In **Antigravity**, launch `msg watch` via `run_command` with **`IsDaemon: true`, `WaitMsBeforeAsync: 500`** so user messages are not queued behind the watcher (it still auto-wakes the session when it exits). In **Claude Code**, use `run_in_background: true`.
