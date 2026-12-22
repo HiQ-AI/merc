@@ -1,4 +1,4 @@
-# Merc
+# <img src="assets/logo.svg" width="32" height="32" align="absmiddle" alt="Merc" /> Merc
 
 Local multi-engine CLI worker pool (`Claude Code`, `Codex CLI`, `Gemini CLI`) and machine-wide controller-to-controller system bus (`merc bus`), with zero extra LLM wrapper tokens.
 
