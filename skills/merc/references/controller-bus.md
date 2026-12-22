@@ -37,15 +37,17 @@ This bypasses host cross-project messaging restrictions with zero extra LLM toke
    ```bash
    merc bus register relic-lead --project "$(pwd)" --role "Relic integration controller" --host antigravity
    ```
-2. **Hang a background listener** (`run_command` with `WaitMsBeforeAsync: 500`):
+2. **Hang a background listener:**
+   - **Antigravity:** call `run_command` with **`IsDaemon: true`, `WaitMsBeforeAsync: 500`** and pass `--timeout 0` so the watcher stays resident without hourly wakeups. Using `IsDaemon: false` causes the UI to queue user messages behind the watcher; `IsDaemon: true` keeps user input unblocked while still auto-waking the session when the watcher exits on message arrival.
+   - **Claude Code:** run in the background (`run_in_background: true`).
    ```bash
-   merc bus watch --for relic-lead --after 0
+   merc bus watch --for relic-lead --after 0 --timeout 0
    ```
    While running, `merc bus peers` reports `relic-lead` as `online`. When another controller sends a `post` or `ask`, `watch` exits `0` immediately with JSON (`{"owner":"bus","source":"bus","messages":[...]}`), waking your session.
 3. **Handle and re-hang immediately:**
    - Act on each message; answer any `kind == "ask"` with `merc bus reply --from relic-lead --to-msg <id> "<answer>"`.
    - Advance your cursor to the highest `messages[].seq` returned.
-   - Immediately restart `merc bus watch --for relic-lead --after <new_seq>` in the background.
+   - Immediately restart `merc bus watch --for relic-lead --after <new_seq> --timeout 0` in the background (with `IsDaemon: true` in Antigravity).
    - If `watch` times out (exit `124`), re-hang it with the same cursor.
 4. **Unregister policy:**
    - Ephemeral / one-off project controllers: run `merc bus unregister <peer-name>` when finished so `peers` stays clean.

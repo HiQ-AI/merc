@@ -54,7 +54,7 @@ merc --owner <id> close <worker> --cleanup-worktree
 # Controller-to-controller system bus (no --owner)
 merc bus register <me> --project "$(pwd)" --role "<responsibility>" --host antigravity
 merc bus peers
-merc bus watch --for <me> --after 0
+merc bus watch --for <me> --after 0 --timeout 0  # Antigravity: IsDaemon: true, WaitMsBeforeAsync: 500
 merc bus post --from <me> --to <peer> "status update"
 ```
 
