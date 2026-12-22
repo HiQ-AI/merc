@@ -18,11 +18,18 @@ main() {
         else
             shasum -a 256 -c archive.sha256
         fi
-        tar -xzf "$archive" merc skills/merc/SKILL.md
+        tar -xzf "$archive" merc skills/merc
     )
     mkdir -p "$bin/skills/merc"
     install -m 0755 "$tmp/merc" "$bin/merc"
     install -m 0644 "$tmp/skills/merc/SKILL.md" "$bin/skills/merc/SKILL.md"
+    if [ -d "$tmp/skills/merc/references" ]; then
+        mkdir -p "$bin/skills/merc/references"
+        for ref in "$tmp/skills/merc/references"/*.md; do
+            [ -f "$ref" ] || continue
+            install -m 0644 "$ref" "$bin/skills/merc/references/$(basename "$ref")"
+        done
+    fi
     "$bin/merc" skill install
     missing=''
     for dep in tmux jq uuidgen; do

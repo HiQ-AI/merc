@@ -561,7 +561,7 @@ usage() {
   printf '%s\n' \
     'Usage: merc [--owner <id>] [--controller <name>] [--engine <claude|codex|gemini>] [--preset <name>] <command> ...' \
     '       merc version' \
-    '       merc skill install [directory]' \
+    '       merc skill install [--force] [directory]' \
     '       merc preset list | show <name> | rm <name> | set <name> --engine <eng> [-- <args...>]' \
     '       merc open <name> [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [--worktree <branch>] [-- <args...>]' \
     '       merc resume <name> [uuid] [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [-- <args...>]' \
@@ -1445,15 +1445,39 @@ case "$action" in
     printf '%s\n' "$VERSION"
     exit 0 ;;
   skill)
-    [[ ${1:-} == install && $# -le 2 ]] || fail 'usage: merc skill install [directory]'
-    dest=${2:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc}
+    [[ ${1:-} == install ]] || fail 'usage: merc skill install [--force] [directory]'
+    shift
+    force_skill=false
+    dest=
+    while (( $# > 0 )); do
+      case "$1" in
+        --force) force_skill=true; shift ;;
+        -?*) fail "unknown skill install option: $1" ;;
+        *) [[ -z "$dest" ]] || fail 'usage: merc skill install [--force] [directory]'; dest=$1; shift ;;
+      esac
+    done
+    dest=${dest:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/merc}
+    src_skill="$(dirname "$0")/skills/merc"
     target="$dest/SKILL.md"
-    if [[ -s "$target" || -L "$target" ]]; then
-      printf 'Kept existing %s\n' "$target"
-    else
+    if [[ "$force_skill" == true ]] || [[ ! -s "$target" && ! -L "$target" ]]; then
       mkdir -p -- "$dest"
-      cp "$(dirname "$0")/skills/merc/SKILL.md" "$target"
+      cp "$src_skill/SKILL.md" "$target"
       printf 'Installed %s\n' "$target"
+    else
+      printf 'Kept existing %s\n' "$target"
+    fi
+    if [[ -d "$src_skill/references" ]]; then
+      mkdir -p -- "$dest/references"
+      shopt -s nullglob
+      for ref_file in "$src_skill/references"/*.md; do
+        ref_target="$dest/references/${ref_file##*/}"
+        if [[ "$force_skill" == true ]] || [[ ! -s "$ref_target" && ! -L "$ref_target" ]]; then
+          cp "$ref_file" "$ref_target"
+          printf 'Installed %s\n' "$ref_target"
+        else
+          printf 'Kept existing %s\n' "$ref_target"
+        fi
+      done
     fi
     exit 0 ;;
   preset)
