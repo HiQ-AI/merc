@@ -577,7 +577,7 @@ function Assert-ResumeRecord([string] $Path) {
 function Usage {
     @'
 Usage: merc.ps1 version
-       merc.ps1 skill install [directory]
+       merc.ps1 skill install [--force] [directory]
        merc.ps1 preset list | show <name> | rm <name> | set <name> --engine <eng> [-- <args...>]
        merc.ps1 [global options] open <name> [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [--worktree <branch>] [-- <args...>]
        merc.ps1 [global options] resume <name> [uuid] [dir] [--engine <eng>] [--controller <name>] [--dir <path>] [--preset <name>] [-- <args...>]
@@ -1746,16 +1746,40 @@ try {
             exit 0
         }
         'skill' {
-            if ($tokens.Count -notin 1,2 -or $tokens[0] -cne 'install') { Fail 'usage: merc skill install [directory]' }
+            if ($tokens.Count -lt 1 -or $tokens[0] -cne 'install') { Fail 'usage: merc skill install [--force] [directory]' }
+            $tokens.RemoveAt(0)
+            $forceSkill = $false
+            $dest = $null
+            foreach ($tok in $tokens) {
+                if ($tok -ceq '--force') { $forceSkill = $true }
+                elseif ($tok.StartsWith('-')) { Fail "unknown skill install option: $tok" }
+                elseif ($null -eq $dest) { $dest = $tok }
+                else { Fail 'usage: merc skill install [--force] [directory]' }
+            }
             $config = $env:CLAUDE_CONFIG_DIR ? $env:CLAUDE_CONFIG_DIR : "$HOME/.claude"
-            $dest = $tokens.Count -eq 2 ? $tokens[1] : "$config/skills/merc"
+            if (-not $dest) { $dest = "$config/skills/merc" }
+            $srcSkill = Join-Path $PSScriptRoot 'skills/merc'
             $target = Join-Path $dest 'SKILL.md'
-            if ((Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).Length) {
+            if (-not $forceSkill -and (Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).Length) {
                 "Kept existing $target"
             } else {
                 New-Item -ItemType Directory -Path $dest -Force | Out-Null
-                Copy-Item -LiteralPath "$PSScriptRoot/skills/merc/SKILL.md" -Destination $target
+                Copy-Item -LiteralPath (Join-Path $srcSkill 'SKILL.md') -Destination $target -Force
                 "Installed $target"
+            }
+            $srcRefs = Join-Path $srcSkill 'references'
+            if ([IO.Directory]::Exists($srcRefs)) {
+                $destRefs = Join-Path $dest 'references'
+                New-Item -ItemType Directory -Path $destRefs -Force | Out-Null
+                foreach ($rf in Get-ChildItem -LiteralPath $srcRefs -Filter '*.md' -File) {
+                    $rt = Join-Path $destRefs $rf.Name
+                    if (-not $forceSkill -and (Test-Path -LiteralPath $rt) -and (Get-Item -LiteralPath $rt).Length) {
+                        "Kept existing $rt"
+                    } else {
+                        Copy-Item -LiteralPath $rf.FullName -Destination $rt -Force
+                        "Installed $rt"
+                    }
+                }
             }
             exit 0
         }

@@ -16,7 +16,7 @@
         Expand-Archive -LiteralPath "$tmp/$archive" -DestinationPath "$tmp/package"
         New-Item -ItemType Directory -Force -Path "$bin/skills/merc" | Out-Null
         Copy-Item "$tmp/package/merc.ps1" "$bin/merc.ps1" -Force
-        Copy-Item "$tmp/package/skills/merc/SKILL.md" "$bin/skills/merc/SKILL.md" -Force
+        Copy-Item "$tmp/package/skills/merc/*" "$bin/skills/merc" -Recurse -Force
         Set-Content "$bin/merc.cmd" '@pwsh.exe -NoProfile -File "%~dp0merc.ps1" %*' -Encoding ascii
         & "$bin/merc.ps1" skill install
         if ($LASTEXITCODE) { throw 'Merc skill installation failed' }

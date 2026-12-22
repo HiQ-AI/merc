@@ -27,6 +27,12 @@ jobs:
           ./merc.ps1 help | Out-Null
           ./merc.ps1 skill install
           if (!(Test-Path "$env:RUNNER_TEMP/skills/merc/SKILL.md")) { throw 'Missing skill' }
+          if (!(Test-Path "$env:RUNNER_TEMP/skills/merc/references/controller-bus.md")) { throw 'Missing skill references' }
+          Set-Content "$env:RUNNER_TEMP/skills/merc/SKILL.md" 'custom'
+          ./merc.ps1 skill install
+          if ((Get-Content "$env:RUNNER_TEMP/skills/merc/SKILL.md" -Raw).Trim() -ne 'custom') { throw 'skill install overwrote without --force' }
+          ./merc.ps1 skill install --force
+          if ((Get-Content "$env:RUNNER_TEMP/skills/merc/SKILL.md" -Raw).Trim() -eq 'custom') { throw 'skill install --force did not overwrite' }
           ./merc.ps1 preset set ci-codex --engine codex '--' -m test-model
           if ($LASTEXITCODE -ne 0) { throw 'Preset set failed' }
           if (-not ((./merc.ps1 preset list) -match 'ci-codex\tcodex')) { throw 'Preset list failed' }
