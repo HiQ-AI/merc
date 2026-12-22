@@ -1,4 +1,4 @@
-# Merc
+# <img src="assets/logo.svg" width="32" height="32" align="absmiddle" alt="Merc" /> Merc
 
 本机多引擎 CLI 会话池（`Claude Code`、`Codex CLI`、`Gemini CLI`）与跨项目主控系统总线（`merc bus`），零额外 LLM 转发开销。
 
