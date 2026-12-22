@@ -15,6 +15,7 @@ jobs:
       - run: python3 tests/msg.py
       - run: python3 tests/codex.py
       - run: python3 tests/v030.py
+      - run: python3 tests/bus.py
       - run: bash tests/install.bash
       - shell: pwsh
         run: |
@@ -34,3 +35,15 @@ jobs:
           $stats = ./merc.ps1 stats --json | ConvertFrom-Json
           if ($stats.totals.turns -ne 0) { throw 'Unexpected stats turns' }
           ./merc.ps1 top --once | Out-Null
+          ./merc.ps1 bus register ci-peer --project $env:RUNNER_TEMP --role 'ci test' --host pwsh
+          if ($LASTEXITCODE -ne 0) { throw 'Bus register failed' }
+          $peers = ./merc.ps1 bus peers --json | ConvertFrom-Json
+          if ($peers.peers.Count -ne 1 -or $peers.peers[0].name -ne 'ci-peer') { throw 'Bus peers failed' }
+          ./merc.ps1 bus post --from ci-peer --to ci-other 'hello bus' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Bus post failed' }
+          $inbox = ./merc.ps1 bus inbox --for ci-other --after 0 | ConvertFrom-Json
+          if ($inbox.messages.Count -ne 1 -or $inbox.messages[0].body -ne 'hello bus') { throw 'Bus inbox failed' }
+          $blog = ./merc.ps1 bus log --limit 10 | ConvertFrom-Json
+          if ($blog.messages.Count -ne 1) { throw 'Bus log failed' }
+          ./merc.ps1 bus unregister ci-peer
+          if ($LASTEXITCODE -ne 0) { throw 'Bus unregister failed' }

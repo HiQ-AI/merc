@@ -576,6 +576,15 @@ usage() {
     '       merc list' \
     '       merc top [--once] [--interval <sec>] [--all-owners]' \
     '       merc stats [--json] [--all-owners]' \
+    '       merc bus register <name> [--project <dir>] [--role <text>] [--host <host>] [--session-id <id>] [--pid <pid>]' \
+    '       merc bus unregister <name>' \
+    '       merc bus peers [--json]' \
+    '       merc bus post --from NAME --to NAME [--kind post|info|done] BODY' \
+    '       merc bus ask --from NAME --to NAME [--timeout SEC] [--notify] BODY' \
+    '       merc bus reply --from NAME --to-msg ID BODY  (BODY: text, --file PATH or -)' \
+    '       merc bus inbox --for NAME [--after SEQ]' \
+    '       merc bus watch --for NAME [--after SEQ] [--timeout SEC] [--since-now]' \
+    '       merc bus log [--limit 20]' \
     '       merc msg post --from NAME --to NAME [--kind post|info|done] BODY' \
     '       merc msg ask --from NAME --to NAME [--timeout SEC] [--notify] BODY' \
     '       merc msg reply --from NAME --to-msg ID BODY  (BODY: text, --file PATH or -)' \
@@ -1111,6 +1120,179 @@ render_top_snapshot() {
   if [[ -n "$asks_out" ]]; then printf '%s' "$asks_out"; else printf '  (none)\n'; fi
   printf '\nRecent Messages:\n'
   if [[ -n "$recent_out" ]]; then printf '%s' "$recent_out"; else printf '  (none)\n'; fi
+
+  local bus_d="$state_root/bus" peers_d="$state_root/bus/peers"
+  local -a bus_peer_files=()
+  shopt -s nullglob
+  if [[ -d "$peers_d" ]]; then bus_peer_files=("$peers_d"/*.json); fi
+  local bus_asks_out= bus_board="$bus_d/messages.jsonl"
+  if [[ -s "$bus_board" ]]; then
+    bus_asks_out=$(jq -Rsc '
+      split("\n")[:-1] | map(fromjson) as $all
+      | ($all | map(select(.reply_to != null) | .reply_to)) as $replied
+      | $all | map(select(.kind == "ask" and (.id as $id | ($replied | index($id) | not))))
+      | .[] | "  [\(.seq)] \(.id) \(.from) -> \(.to): \((.body // "") | gsub("[\r\n]+"; " ") | .[0:80])"
+    ' < "$bus_board" 2>/dev/null || true)
+  fi
+  if (( ${#bus_peer_files[@]} > 0 )) || [[ -n "$bus_asks_out" ]]; then
+    printf '\nController Bus:\n'
+    local pf p_name p_wpid p_st p_host p_proj p_role
+    for pf in "${bus_peer_files[@]+"${bus_peer_files[@]}"}"; do
+      p_name=$(jq -r '.name // ""' "$pf" 2>/dev/null || true)
+      p_wpid=$(jq -r '.watcher_pid // ""' "$pf" 2>/dev/null || true)
+      p_host=$(jq -r '.host // "unknown"' "$pf" 2>/dev/null || printf 'unknown')
+      p_proj=$(jq -r '.project // ""' "$pf" 2>/dev/null || true)
+      p_role=$(jq -r '.role // ""' "$pf" 2>/dev/null || true)
+      p_st=idle
+      if [[ "$p_wpid" =~ ^[0-9]+$ ]] && kill -0 "$p_wpid" 2>/dev/null; then p_st=online; fi
+      printf '  %s [%s] (%s) %s — %s\n' "$p_name" "$p_st" "$p_host" "$p_proj" "$p_role"
+    done
+    if [[ -n "$bus_asks_out" ]]; then
+      printf '  Pending Bus Asks:\n%s\n' "$bus_asks_out"
+    fi
+  fi
+}
+
+bus_touch_peer() {
+  local pname=$1 wpid=${2:-} bus_d="$state_root/bus" peers_d="$state_root/bus/peers"
+  private_state_dir "$state_root"
+  private_state_dir "$bus_d"
+  private_state_dir "$peers_d"
+  local pf="$peers_d/$pname.json" now tmp wpid_json='null'
+  [[ ! -L "$pf" ]] || fail 'unsafe peer record'
+  now=$(/bin/date +%s)
+  if [[ "$wpid" =~ ^[0-9]+$ ]]; then wpid_json=$wpid; fi
+  tmp="$pf.tmp.$$"
+  if [[ -f "$pf" ]]; then
+    jq -c --argjson wp "$wpid_json" --argjson now "$now" '.watcher_pid = $wp | .updated_at = $now' "$pf" > "$tmp"
+  else
+    jq -cn --arg name "$pname" --argjson wp "$wpid_json" --argjson now "$now" \
+      '{name:$name,project:"",role:"",host:"unknown",session_id:"",watcher_pid:$wp,registered_at:$now,updated_at:$now}' > "$tmp"
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$pf"
+}
+
+bus_cmd() {
+  local sub=${1:-} bus_d="$state_root/bus" peers_d="$state_root/bus/peers"
+  [[ -n "$sub" ]] || fail 'bus needs register, unregister, peers, post, ask, reply, inbox, watch or log'
+  shift
+  private_state_dir "$state_root"
+  private_state_dir "$bus_d"
+  private_state_dir "$peers_d"
+  case "$sub" in
+    register)
+      (( $# >= 1 )) || fail 'usage: merc bus register <name> [--project <dir>] [--role <text>] [--host <host>] [--session-id <id>] [--pid <pid>]'
+      local pname=$1 proj=$default_dir role= host=unknown sess= wpid= wpid_set=false now pf tmp wpid_json='null' existing_wp=
+      shift
+      is_valid_name "$pname" || fail 'invalid peer name'
+      [[ "$pname" != all ]] || fail "peer name cannot be 'all'"
+      while (( $# > 0 )); do
+        case "$1" in
+          --project) [[ $# -ge 2 ]] || fail '--project needs a value'; proj=$2; shift 2 ;;
+          --role) [[ $# -ge 2 ]] || fail '--role needs a value'; role=$2; shift 2 ;;
+          --host) [[ $# -ge 2 ]] || fail '--host needs a value'; host=$2; shift 2 ;;
+          --session-id) [[ $# -ge 2 ]] || fail '--session-id needs a value'; sess=$2; shift 2 ;;
+          --pid)
+            [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || fail '--pid needs a positive integer'
+            wpid=$2; wpid_set=true; shift 2 ;;
+          *) fail "unknown bus register option: $1" ;;
+        esac
+      done
+      ! has_controls "$proj" || fail 'invalid --project'
+      ! has_controls "$role" || fail 'invalid --role'
+      ! has_controls "$host" || fail 'invalid --host'
+      ! has_controls "$sess" || fail 'invalid --session-id'
+      pf="$peers_d/$pname.json"
+      [[ ! -L "$pf" ]] || fail 'unsafe peer record'
+      if [[ "$wpid_set" == false && -f "$pf" ]]; then
+        existing_wp=$(jq -r '.watcher_pid // ""' "$pf" 2>/dev/null || true)
+        if [[ "$existing_wp" =~ ^[0-9]+$ ]] && kill -0 "$existing_wp" 2>/dev/null; then
+          wpid=$existing_wp
+        fi
+      fi
+      if [[ "$wpid" =~ ^[0-9]+$ ]]; then wpid_json=$wpid; fi
+      now=$(/bin/date +%s)
+      tmp="$pf.tmp.$$"
+      jq -cn \
+        --arg name "$pname" \
+        --arg project "$proj" \
+        --arg role "$role" \
+        --arg host "$host" \
+        --arg sid "$sess" \
+        --argjson wp "$wpid_json" \
+        --argjson now "$now" \
+        '{name:$name,project:$project,role:$role,host:$host,session_id:$sid,watcher_pid:$wp,registered_at:$now,updated_at:$now}' > "$tmp"
+      chmod 600 "$tmp" 2>/dev/null || true
+      mv -f -- "$tmp" "$pf"
+      printf 'Registered peer %s\t%s\t%s\t%s\n' "$pname" "$host" "$proj" "$role"
+      ;;
+    unregister)
+      (( $# == 1 )) || fail 'usage: merc bus unregister <name>'
+      local pname=$1 pf="$peers_d/$1.json"
+      is_valid_name "$pname" || fail 'invalid peer name'
+      [[ -f "$pf" && ! -L "$pf" ]] || fail "peer not found: $pname"
+      rm -f -- "$pf"
+      printf 'Unregistered peer %s\n' "$pname"
+      ;;
+    peers)
+      local want_json=false
+      while (( $# > 0 )); do
+        case "$1" in
+          --json) want_json=true; shift ;;
+          *) fail "unknown bus peers option: $1" ;;
+        esac
+      done
+      shopt -s nullglob
+      local -a pfiles=("$peers_d"/*.json)
+      local rows_tmp pf wpid pstate out_json
+      rows_tmp=$(mktemp "${TMPDIR:-/tmp}/merc-bus-peers.XXXXXX")
+      trap 'rm -f -- "$rows_tmp"' RETURN
+      for pf in "${pfiles[@]+"${pfiles[@]}"}"; do
+        wpid=$(jq -r '.watcher_pid // ""' "$pf" 2>/dev/null || true)
+        pstate=idle
+        if [[ "$wpid" =~ ^[0-9]+$ ]] && kill -0 "$wpid" 2>/dev/null; then pstate=online; fi
+        jq -c --arg st "$pstate" '. + {state:$st}' "$pf" >> "$rows_tmp"
+      done
+      out_json=$(jq -Rsc 'split("\n")[:-1] | map(fromjson) | sort_by(.name) | {peers:.}' < "$rows_tmp")
+      if [[ "$want_json" == true ]]; then
+        printf '%s\n' "$out_json"
+        return
+      fi
+      printf '%-16s %-7s %-12s %-32s %-28s %s\n' NAME STATE HOST PROJECT ROLE LAST_SEEN
+      jq -r '.peers[] | "\(.name)\t\(.state)\t\(.host)\t\(.project)\t\(.role)\t\(.updated_at | strflocaltime("%Y-%m-%d %H:%M:%S"))"' <<< "$out_json" |
+        while IFS=$'\t' read -r pn ps ph pp pr pt; do
+          printf '%-16s %-7s %-12s %-32s %-28s %s\n' "$pn" "$ps" "$ph" "$pp" "$pr" "$pt"
+        done
+      ;;
+    post|ask|reply|inbox|log)
+      local state="$bus_d" owner="bus"
+      msg "$sub" "$@"
+      ;;
+    watch)
+      local a prev_a= recipient=
+      for a in "$@"; do
+        if [[ "$prev_a" == --for ]]; then recipient=$a; fi
+        [[ "$a" != --worker && "$a" != --all ]] || fail 'bus watch does not accept --worker or --all'
+        prev_a=$a
+      done
+      [[ -n "$recipient" ]] || fail '--for required'
+      is_valid_name "$recipient" || fail 'invalid --for peer name'
+      local state="$bus_d" owner="bus" rc=0
+      bus_touch_peer "$recipient" "$$"
+      trap 'bus_touch_peer "$recipient" "" >/dev/null 2>&1 || true' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      set +e
+      msg watch "$@"
+      rc=$?
+      set -e
+      trap - EXIT INT TERM
+      bus_touch_peer "$recipient" "" >/dev/null 2>&1 || true
+      exit "$rc"
+      ;;
+    *) fail 'bus needs register, unregister, peers, post, ask, reply, inbox, watch or log' ;;
+  esac
 }
 
 stats_cmd() {
@@ -1276,6 +1458,10 @@ case "$action" in
     exit 0 ;;
   preset)
     preset_cmd "$@"
+    exit 0 ;;
+  bus)
+    [[ -z "$owner" ]] || fail 'bus is machine-wide and does not take --owner'
+    bus_cmd "$@"
     exit 0 ;;
   open|resume|close|clear|compact|send|read|wait|tail|stop|msg|list|top|stats) ;;
   *) usage >&2; exit 2 ;;

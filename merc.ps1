@@ -593,6 +593,15 @@ Usage: merc.ps1 version
        merc.ps1 [global options] list
        merc.ps1 [global options] top [--once] [--interval <sec>] [--all-owners]
        merc.ps1 [global options] stats [--json] [--all-owners]
+       merc.ps1 bus register <name> [--project <dir>] [--role <text>] [--host <host>] [--session-id <id>] [--pid <pid>]
+       merc.ps1 bus unregister <name>
+       merc.ps1 bus peers [--json]
+       merc.ps1 bus post --from NAME --to NAME [--kind post|info|done] BODY
+       merc.ps1 bus ask --from NAME --to NAME [--timeout SEC] [--notify] BODY
+       merc.ps1 bus reply --from NAME --to-msg ID BODY (text, --file PATH or -)
+       merc.ps1 bus inbox --for NAME [--after SEQ]
+       merc.ps1 bus watch --for NAME [--after SEQ] [--timeout SEC] [--since-now]
+       merc.ps1 bus log [--limit 20]
        merc.ps1 [global options] msg post --from NAME --to NAME [--kind post|info|done] BODY
        merc.ps1 [global options] msg ask --from NAME --to NAME [--timeout SEC] [--notify] BODY
        merc.ps1 [global options] msg reply --from NAME --to-msg ID BODY (text, --file PATH or -)
@@ -1224,6 +1233,158 @@ function Invoke-TopCommand([string] $RootDir, [string] $CurrentState, [string] $
     if ($asks.Count) { foreach ($a in $asks) { Write-Output $a } } else { Write-Output '  (none)' }
     Write-Output "`nRecent Messages:"
     if ($recents.Count) { foreach ($r in $recents) { Write-Output $r } } else { Write-Output '  (none)' }
+
+    $busDir = Join-Path $RootDir 'bus'
+    $peersDir = Join-Path $busDir 'peers'
+    $busPeerFiles = if ([IO.Directory]::Exists($peersDir)) { @(Get-ChildItem -LiteralPath $peersDir -Filter '*.json' -File -Force | Sort-Object Name) } else { @() }
+    $busAsks = @()
+    $busBoard = Join-Path $busDir 'messages.jsonl'
+    if ([IO.File]::Exists($busBoard)) {
+        $bmsgs = @(Read-Messages $busBoard)
+        $breplied = [Collections.Generic.HashSet[string]]::new()
+        foreach ($m in $bmsgs) { if ($m.reply_to) { $null = $breplied.Add([string]$m.reply_to) } }
+        foreach ($m in $bmsgs) {
+            if ($m.kind -ceq 'ask' -and -not $breplied.Contains([string]$m.id)) {
+                $busAsks += "  [$($m.seq)] $($m.id) $($m.from) -> $($m.to): $($m.body)"
+            }
+        }
+    }
+    if ($busPeerFiles.Count -gt 0 -or $busAsks.Count -gt 0) {
+        Write-Output "`nController Bus:"
+        foreach ($pf in $busPeerFiles) {
+            try {
+                $p = [IO.File]::ReadAllText($pf.FullName) | ConvertFrom-Json -AsHashtable
+                $st = if ($p.ContainsKey('watcher_pid') -and $p.watcher_pid -and (Test-PidAlive ([string]$p.watcher_pid))) { 'online' } else { 'idle' }
+                Write-Output "  $($p.name) [$st] ($($p.host)) $($p.project) — $($p.role)"
+            } catch { }
+        }
+        if ($busAsks.Count -gt 0) {
+            Write-Output '  Pending Bus Asks:'
+            foreach ($a in $busAsks) { Write-Output $a }
+        }
+    }
+}
+
+function Test-PidAlive([string] $RawPid) {
+    if (-not $RawPid -or $RawPid -notmatch '^[0-9]+$') { return $false }
+    try {
+        $proc = [Diagnostics.Process]::GetProcessById([int]$RawPid)
+        try { return -not $proc.HasExited } finally { $proc.Dispose() }
+    } catch [ArgumentException] { return $false }
+}
+
+function Update-BusPeerWatcher([string] $BusDir, [string] $PeerName, $WatcherPid) {
+    $peersDir = Join-Path $BusDir 'peers'
+    if (-not [IO.Directory]::Exists($peersDir)) { New-Item -ItemType Directory -Path $peersDir -Force | Out-Null }
+    $pf = Join-Path $peersDir "$PeerName.json"
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ([IO.File]::Exists($pf)) {
+        $p = [IO.File]::ReadAllText($pf) | ConvertFrom-Json -AsHashtable
+        $p.watcher_pid = $WatcherPid
+        $p.updated_at = $now
+    } else {
+        $p = @{ name = $PeerName; project = ''; role = ''; host = 'unknown'; session_id = ''; watcher_pid = $WatcherPid; registered_at = $now; updated_at = $now }
+    }
+    Write-AtomicJson $pf $p
+}
+
+function Invoke-BusCommand([string] $RootDir, $ArgsList) {
+    if ($ArgsList.Count -eq 0) { Fail 'bus needs register, unregister, peers, post, ask, reply, inbox, watch or log' }
+    $sub = [string]$ArgsList[0]; $ArgsList.RemoveAt(0)
+    $busDir = Join-Path $RootDir 'bus'
+    $peersDir = Join-Path $busDir 'peers'
+    foreach ($d in @($RootDir, $busDir, $peersDir)) {
+        if (-not [IO.Directory]::Exists($d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    }
+    switch -CaseSensitive ($sub) {
+        'register' {
+            if ($ArgsList.Count -lt 1) { Fail 'usage: merc bus register <name> [--project <dir>] [--role <text>] [--host <host>] [--session-id <id>] [--pid <pid>]' }
+            $pname = [string]$ArgsList[0]; $ArgsList.RemoveAt(0); Assert-Name $pname
+            if ($pname -ceq 'all') { Fail "peer name cannot be 'all'" }
+            $proj = (Get-Location).ProviderPath; $role = ''; $peerHost = 'unknown'; $sess = ''; $wpid = $null; $wpidSet = $false
+            while ($ArgsList.Count -gt 0) {
+                $optTok = [string]$ArgsList[0]; $ArgsList.RemoveAt(0)
+                if ($ArgsList.Count -eq 0) { Fail "$optTok needs a value" }
+                $valTok = [string]$ArgsList[0]; $ArgsList.RemoveAt(0)
+                switch -CaseSensitive ($optTok) {
+                    '--project' { $proj = $valTok }
+                    '--role' { $role = $valTok }
+                    '--host' { $peerHost = $valTok }
+                    '--session-id' { $sess = $valTok }
+                    '--pid' { if ($valTok -notmatch '^[0-9]+$') { Fail '--pid needs a positive integer' }; $wpid = [long]$valTok; $wpidSet = $true }
+                    default { Fail "unknown bus register option: $optTok" }
+                }
+            }
+            $pf = Join-Path $peersDir "$pname.json"
+            if (-not $wpidSet -and [IO.File]::Exists($pf)) {
+                try {
+                    $existing = [IO.File]::ReadAllText($pf) | ConvertFrom-Json -AsHashtable
+                    if ($existing.ContainsKey('watcher_pid') -and $existing.watcher_pid -and (Test-PidAlive ([string]$existing.watcher_pid))) {
+                        $wpid = [long]$existing.watcher_pid
+                    }
+                } catch { }
+            }
+            $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $rec = @{ name = $pname; project = $proj; role = $role; host = $peerHost; session_id = $sess; watcher_pid = $wpid; registered_at = $now; updated_at = $now }
+            Write-AtomicJson $pf $rec
+            Write-Output "Registered peer $pname`t$peerHost`t$proj`t$role"
+        }
+        'unregister' {
+            if ($ArgsList.Count -ne 1) { Fail 'usage: merc bus unregister <name>' }
+            $pname = [string]$ArgsList[0]; Assert-Name $pname
+            $pf = Join-Path $peersDir "$pname.json"
+            if (-not [IO.File]::Exists($pf)) { Fail "peer not found: $pname" }
+            [IO.File]::Delete($pf)
+            Write-Output "Unregistered peer $pname"
+        }
+        'peers' {
+            $wantJson = $false
+            foreach ($tok in $ArgsList) {
+                if ($tok -ceq '--json') { $wantJson = $true }
+                else { Fail "unknown bus peers option: $tok" }
+            }
+            $peers = @()
+            foreach ($pf in (Get-ChildItem -LiteralPath $peersDir -Filter '*.json' -File -Force | Sort-Object Name)) {
+                try {
+                    $p = [IO.File]::ReadAllText($pf.FullName) | ConvertFrom-Json -AsHashtable
+                    $p['state'] = if ($p.ContainsKey('watcher_pid') -and $p.watcher_pid -and (Test-PidAlive ([string]$p.watcher_pid))) { 'online' } else { 'idle' }
+                    $peers += $p
+                } catch { }
+            }
+            if ($wantJson) { @{ peers = @($peers) } | ConvertTo-Json -Depth 6 -Compress; return }
+            Write-Output ('{0,-16} {1,-7} {2,-12} {3,-32} {4,-28} {5}' -f 'NAME','STATE','HOST','PROJECT','ROLE','LAST_SEEN')
+            foreach ($p in $peers) {
+                $dt = [DateTimeOffset]::FromUnixTimeSeconds([long]$p.updated_at).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                Write-Output ('{0,-16} {1,-7} {2,-12} {3,-32} {4,-28} {5}' -f $p.name,$p.state,$p.host,$p.project,$p.role,$dt)
+            }
+        }
+        { $_ -cin @('post','ask','reply','inbox','log','watch') } {
+            $recipient = $null
+            if ($sub -ceq 'watch') {
+                for ($i = 0; $i -lt $ArgsList.Count; $i++) {
+                    if ($ArgsList[$i] -cin @('--worker', '--all')) { Fail 'bus watch does not accept --worker or --all' }
+                    if ($ArgsList[$i] -ceq '--for' -and $i + 1 -lt $ArgsList.Count) { $recipient = [string]$ArgsList[$i + 1] }
+                }
+                if (-not $recipient) { Fail '--for required' }
+                Assert-Name $recipient
+            }
+            $script:state = $busDir
+            $script:owner = 'bus'
+            $msgTokens = [Collections.Generic.List[string]]::new()
+            $msgTokens.Add($sub)
+            foreach ($a in $ArgsList) { $msgTokens.Add([string]$a) }
+            $savedTokens = $script:tokens
+            $script:tokens = $msgTokens
+            try {
+                if ($sub -ceq 'watch') { Update-BusPeerWatcher $busDir $recipient $PID }
+                Invoke-Message
+            } finally {
+                if ($sub -ceq 'watch') { Update-BusPeerWatcher $busDir $recipient $null }
+                $script:tokens = $savedTokens
+            }
+        }
+        default { Fail 'bus needs register, unregister, peers, post, ask, reply, inbox, watch or log' }
+    }
 }
 
 function Test-DetachedPidAlive([string] $State, [string] $EngineName, [string] $Name) {
@@ -1600,6 +1761,12 @@ try {
         }
         'preset' {
             Invoke-PresetCommand $tokens
+            exit 0
+        }
+        'bus' {
+            if ($null -ne $owner) { Fail 'bus is machine-wide and does not take --owner' }
+            $rootDir = if ($null -ne $stateOption) { $stateOption } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'merc' } else { Join-Path $HOME '.local/state/merc' }
+            Invoke-BusCommand $rootDir $tokens
             exit 0
         }
         'stats' {

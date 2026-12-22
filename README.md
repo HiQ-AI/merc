@@ -20,6 +20,7 @@ Orchestrate long-lived local Claude Code, Codex CLI and Gemini CLI workers acros
 - Start named Claude Code, Codex CLI, or Gemini CLI workers (`--engine claude|codex|gemini`) with reusable `--preset` profiles and flexible flag ordering.
 - Isolate parallel tasks with built-in `--worktree <branch>` / `close --cleanup-worktree` management.
 - Monitor progress with `merc tail`, interrupt turns safely with `merc stop`, auto-retry transient failures, watch all workers with `msg watch --all`, inspect the live `merc top` dashboard, and track cost/latency with `merc stats`.
+- Connect controllers across separate projects and frameworks (Antigravity, Claude Code, Codex, Cursor) via the machine-wide `merc bus` system bus (`register`, `peers`, `watch`, `post`/`ask`/`reply`).
 - Group workers by controller so each controller lists and manages its own sessions.
 - Post updates, ask questions and wait for replies on a shared local message board.
 
@@ -85,6 +86,29 @@ merc --owner "$owner" close codex-a --cleanup-worktree
 ```
 
 Gemini CLI is also supported via `--engine gemini` (`gemini --output-format stream-json` / `--resume`). Detached engines (`codex`, `gemini`) auto-retry transient network/5xx errors (`MERC_RETRY_DELAYS`, default `"30 60 120"`), report `running` in `merc list`, and reject `compact` (Claude-only). Reserved flags: Codex `--json`, `-o`/`--output-last-message`, `-C`/`--cd`, `--ephemeral`; Gemini `--output-format`, `-o`, `-p`/`--prompt`, `-r`/`--resume`. On Windows, start with `merc help`. See the [manual](docs/manual).
+
+## Controller-to-Controller Bus (`merc bus`)
+
+Use `merc msg` (with `--owner`) for **private controller ↔ worker** messages. Use `merc bus` (no `--owner`) as a **machine-wide controller ↔ controller** system bus under `~/.local/state/merc/bus/` (`%LOCALAPPDATA%\merc\bus\` on Windows), bridging separate projects or agent hosts (Antigravity cross-project sessions, Claude Code, Codex, Cursor) with zero extra LLM tokens:
+
+```sh
+# 1. Register each controller session and start a background listener
+merc bus register atuo --project /path/to/workspace --role "Platform commander" --host antigravity
+merc bus watch --for atuo --after 0
+
+# 2. Discover active controllers (cross-framework ListAgents)
+merc bus peers
+
+# 3. Message another controller directly (non-blocking post, or blocking ask/reply)
+merc bus post --from atuo --to relic-lead "Check status of #937"
+merc bus ask --from atuo --to relic-lead --timeout 300 "Ready to release?"
+merc bus reply --from relic-lead --to-msg <msg_id> "Green to release"
+```
+
+## Design Trade-offs
+
+- **No free-form worker-to-worker Swarm:** Workers report only to their owning controller (`merc msg`). Unguarded peer-to-peer chat between workers leads to ping-pong token burn, silent contract drift, and fragmented debugging—and soft skill-level warnings ("use sparingly") do not reliably prevent agents from chatting once a free-form channel is exposed. Cross-project coordination belongs on `merc bus` between controllers.
+- **Direct CLI calls over thin-shell LLM subagent wrappers:** Live benchmarking with a lightweight wrapper model (`flash_lite`) showed ~30.5K prompt/cache tokens per step (~275K–550K+ tokens per clean round-trip, 2.3M on a retry loop), +25s setup latency, and rule violations under retries. Calling `merc` directly from the controller incurs zero wrapper token overhead.
 
 ## Use with AI Agents
 

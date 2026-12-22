@@ -157,6 +157,24 @@ merc --owner <controller-id> close <unique-worker-name>
 
 Close only finished, no-longer-needed owned workers. Windows close force-terminates the owned Claude child; macOS closes only the recorded tmux session. Never replace refusal with `kill`, `pkill`, process-tree termination or closing the whole terminal application. On ambiguous send/close failure, inspect the result before retrying; do not delete a record/lock to obtain apparent success. Confirm closure in the scoped CLI list and native discovery.
 
+## Controller-to-controller bus (`merc bus`)
+
+Keep `merc msg` (with `--owner`) strictly for private controller ↔ worker traffic. Use `merc bus` (no `--owner`) to discover and message other controllers on this machine across separate projects or hosts (Antigravity cross-project sessions, Claude Code, Codex, Cursor):
+
+```bash
+merc bus register <peer-name> --project <dir> --role "<responsibility>" --host <host>
+merc bus peers [--json]
+merc bus watch --for <peer-name> --after 0          # marks peer online while running
+merc bus post --from <me> --to <peer> "update"
+merc bus ask --from <me> --to <peer> --timeout 300 "question"
+merc bus reply --from <me> --to-msg <id> "answer"
+```
+
+## Design trade-offs
+
+- **No free-form worker Swarm:** Do not wire workers to chat freely with each other. Unguarded peer chat causes ping-pong loops, silent contract drift, and fragmented debugging; soft skill-level cautions ("use sparingly") do not reliably hold. Keep worker messages hub-and-spoke via `merc msg`, and route cross-project handoffs between controllers on `merc bus`.
+- **No thin-shell LLM wrapper subagent:** Call `merc` directly from the controller. Live benchmarking showed ~30.5K tokens/step (~275K–550K+ tokens per clean round-trip, 2.32M on retry loop), +25s overhead, and rule violations under retries.
+
 ## Report the result
 
 Keep worker identifiers, launch details and routine progress internal unless requested. Distinguish dispatch from completion. Report material deliveries, major blockers or decisions requiring the user. Never report another controller’s idle workers as available capacity.
