@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import pty
+import signal
 import stat
 import subprocess
 import tempfile
@@ -13,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MERC = ROOT / 'merc'
 
 MOCK_CODEX = r'''#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -29,6 +31,33 @@ mode = 'fail' if 'TRIGGER-FAIL' in prompt else ('resume' if len(args) > 1 and ar
 rec = {'args': args, 'cwd': os.getcwd(), 'prompt': prompt, 'mode': mode}
 with log.open('a') as f:
     f.write(json.dumps(rec) + '\n')
+
+if 'PTY-HUP-CHECK' in prompt:
+    def on_hup(_sig, _frame):
+        sys.exit(129)
+    signal.signal(signal.SIGHUP, on_hup)
+    marker = home / 'pty-hup-marker.json'
+    marker.write_text(json.dumps({
+        'pid': os.getpid(),
+        'pgid': os.getpgrp(),
+        'sid': os.getsid(0),
+    }))
+    time.sleep(1.2)
+    tid = '01999999-aaaa-bbbb-cccc-000000000099'
+    msg = 'PTY_HUP_SURVIVED'
+    print(json.dumps({'type': 'thread.started', 'thread_id': tid}), flush=True)
+    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': msg}}), flush=True)
+    print(json.dumps({'type': 'turn.completed'}), flush=True)
+    if out_file:
+        Path(out_file).write_text(msg)
+    sys.exit(0)
+
+if 'SLEEP-FOREVER' in prompt:
+    child_marker = home / 'sleep-child.pid'
+    child = subprocess.Popen(['sleep', '60'])
+    child_marker.write_text(json.dumps({'parent': os.getpid(), 'child': child.pid}))
+    child.wait()
+    sys.exit(0)
 
 if mode == 'fail':
     print(json.dumps({'type': 'thread.started', 'thread_id': '01999999-1111-2222-3333-444444444444'}))
@@ -174,6 +203,63 @@ class CodexEngineTests(unittest.TestCase):
         # Close cleans up all state files
         self.run_cli('--owner', 'codexowner', 'close', 'w1')
         self.assertNotIn('w1', self.run_cli('--owner', 'codexowner', 'list').stdout)
+
+    def test_detached_codex_survives_caller_pty_close_and_sighup(self):
+        self.run_cli('--owner', 'codexowner', 'open', '--engine', 'codex', 'w_pty', self.project)
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            ['/bin/bash', str(MERC), '--owner', 'codexowner', 'send', 'w_pty', 'PTY-HUP-CHECK'],
+            cwd=self.project,
+            env=self.env,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+            close_fds=True,
+        )
+        send_sid = proc.pid
+        os.close(slave)
+        rc = proc.wait(timeout=15)
+        self.assertEqual(rc, 0)
+        try:
+            os.killpg(send_sid, signal.SIGHUP)
+        except ProcessLookupError:
+            pass
+        os.close(master)
+
+        turn = json.loads(self.run_cli('--owner', 'codexowner', 'wait', 'w_pty', '--json', timeout=15).stdout)
+        self.assertEqual(turn['exit_code'], 0, turn)
+        self.assertEqual(turn['last_assistant_message'], 'PTY_HUP_SURVIVED')
+        marker = json.loads((self.home / 'pty-hup-marker.json').read_text())
+        self.assertEqual(marker['sid'], marker['pgid'])
+        self.assertNotEqual(marker['sid'], send_sid)
+        self.run_cli('--owner', 'codexowner', 'close', 'w_pty')
+
+    def test_stop_kills_detached_process_group_tree(self):
+        self.run_cli('--owner', 'codexowner', 'open', '--engine', 'codex', 'w_stop', self.project)
+        self.run_cli('--owner', 'codexowner', 'send', 'w_stop', 'SLEEP-FOREVER')
+        child_marker = self.home / 'sleep-child.pid'
+        deadline = time.time() + 10
+        while not child_marker.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(child_marker.exists(), 'sleep child marker was not created')
+        pids = json.loads(child_marker.read_text())
+        self.run_cli('--owner', 'codexowner', 'stop', 'w_stop')
+        # Give OS a moment to reap child processes
+        dead_deadline = time.time() + 5
+        while time.time() < dead_deadline:
+            alive = []
+            for p in (pids['parent'], pids['child']):
+                try:
+                    os.kill(p, 0)
+                    alive.append(p)
+                except ProcessLookupError:
+                    pass
+            if not alive:
+                break
+            time.sleep(0.1)
+        self.assertEqual(alive, [], f'leftover processes after merc stop: {alive}')
+        self.run_cli('--owner', 'codexowner', 'close', 'w_stop')
 
 
 if __name__ == '__main__':
