@@ -641,19 +641,52 @@ detached_pid_alive() {
 }
 
 spawn_detached_runner() {
-  # Start detached engine runner in its own session (setsid) so closing the
-  # caller's PTY or signaling the caller's process group (SIGHUP) never kills
-  # the background codex/gemini worker.
-  if command -v setsid >/dev/null 2>&1; then
-    setsid nohup "$@" >/dev/null 2>&1 < /dev/null &
-  elif command -v perl >/dev/null 2>&1; then
-    perl -MPOSIX=setsid -e 'setsid() or die $!; $SIG{HUP} = "IGNORE"; exec @ARGV or die $!' -- "$@" >/dev/null 2>&1 < /dev/null &
+  # Start detached engine runner in its own session (setsid) and wait until
+  # setsid() + SIGHUP=IGNORE have completed before returning so an immediate
+  # caller PTY close / SIGHUP can never kill the worker mid-spawn, and so
+  # SPAWNED_PID always matches the real post-setsid runner PID.
+  local ready_file=$1
+  shift
+  rm -f -- "$ready_file" "$ready_file.tmp"
+  if command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX=setsid -e '
+      my $rf = shift @ARGV;
+      setsid() or die $!;
+      $SIG{HUP} = "IGNORE";
+      open(my $fh, ">", "$rf.tmp") or die $!;
+      print $fh "$$\n";
+      close $fh;
+      rename "$rf.tmp", $rf or die $!;
+      exec @ARGV or die $!;
+    ' -- "$ready_file" "$@" >/dev/null 2>&1 < /dev/null &
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, signal, sys; os.setsid(); signal.signal(signal.SIGHUP, signal.SIG_IGN); os.execvp(sys.argv[1], sys.argv[1:])' "$@" >/dev/null 2>&1 < /dev/null &
+    python3 -c '
+import os, signal, sys
+rf = sys.argv[1]
+os.setsid()
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+tmp = rf + ".tmp"
+with open(tmp, "w") as f:
+    f.write(f"{os.getpid()}\n")
+os.replace(tmp, rf)
+os.execvp(sys.argv[2], sys.argv[2:])
+' "$ready_file" "$@" >/dev/null 2>&1 < /dev/null &
+  elif command -v setsid >/dev/null 2>&1; then
+    setsid nohup /bin/sh -c 'rf=$1; shift; printf "%s\n" "$$" > "$rf.tmp" && mv -f "$rf.tmp" "$rf"; exec "$@"' _ "$ready_file" "$@" >/dev/null 2>&1 < /dev/null &
   else
-    nohup "$@" >/dev/null 2>&1 < /dev/null &
+    nohup /bin/sh -c 'rf=$1; shift; printf "%s\n" "$$" > "$rf.tmp" && mv -f "$rf.tmp" "$rf"; exec "$@"' _ "$ready_file" "$@" >/dev/null 2>&1 < /dev/null &
   fi
   SPAWNED_PID=$!
+  local _i
+  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do
+    if [[ -s "$ready_file" ]]; then
+      IFS= read -r SPAWNED_PID < "$ready_file" || true
+      rm -f -- "$ready_file"
+      return 0
+    fi
+    sleep 0.02
+  done
+  rm -f -- "$ready_file" "$ready_file.tmp"
 }
 
 kill_detached_tree() {
@@ -2184,7 +2217,8 @@ if is_detached_engine "$engine"; then
     [[ "$after_seq" =~ ^[0-9]+$ ]] || after_seq=0
     printf '%s\n' "$after_seq" > "$sent_seq_file"
     self=$(cd -- "$(dirname -- "$0")" && pwd -P)/${0##*/}
-    spawn_detached_runner /bin/bash "$self" "--internal-${engine}-run" "$state" "$name" "$prompt_file"
+    ready_file="$state/${engine}-ready-$name.$$"
+    spawn_detached_runner "$ready_file" /bin/bash "$self" "--internal-${engine}-run" "$state" "$name" "$prompt_file"
     printf '%s\n' "$SPAWNED_PID" > "$state/${engine}-pid-$name"
     printf 'send submitted for %s (after_seq=%s)\n' "$name" "$after_seq"
     exit 0
