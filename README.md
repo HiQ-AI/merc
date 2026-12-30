@@ -58,16 +58,17 @@ Add `~/.local/bin` to `PATH` and run `merc version`. The installer places the sk
 
 Worker commands require `--owner <controller-id>` (a stable non-secret label per controlling conversation). On `open` / `resume`, `--engine`, `--controller`, `--dir`, `--preset`, and `--worktree` (`open` only) are accepted in any order before `--` (quote `'--'` in PowerShell).
 
-**Quick Claude worker (tmux):**
+**Quick Claude worker (default & recommended, tmux + preset + worktree):**
 
 ```sh
 owner=$(uuidgen)
 
-merc --owner "$owner" --controller lead open worker-a /path/to/repo
+merc preset set claude-dev --engine claude -- --permission-mode bypassPermissions
+merc --owner "$owner" open worker-a --preset claude-dev --controller lead --worktree feat/demo --dir /path/to/repo
 merc --owner "$owner" send worker-a "Review PR #42 and report findings"
 merc --owner "$owner" msg watch --for lead --all
 merc --owner "$owner" read worker-a
-merc --owner "$owner" close worker-a
+merc --owner "$owner" close worker-a --cleanup-worktree
 ```
 
 Attach visually at any time with `tmux -L merc attach -t worker-a` (`Ctrl-b` then `d` to detach).

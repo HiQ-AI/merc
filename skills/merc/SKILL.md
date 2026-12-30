@@ -30,15 +30,17 @@ Use the installed `merc` CLI (`merc.ps1` on Windows) directly from the controlle
 3. **Stable controller ID:** choose one fresh ID per controlling conversation (reuse its session UUID if available, else `uuidgen` / `[guid]::NewGuid().ToString('D')`) and keep it across compaction/resume. Use globally distinct worker names (`<owner-frag>-<role>-<n>`, <=64 chars).
 4. **Strict namespace hygiene:** an empty `merc --owner <id> list` means no workers for you—never inspect, adopt, or mutate foreign/legacy namespaces without explicit authorization. Owner IDs are non-secret grouping labels, not credentials.
 5. **No global config tampering or secret leakage:** never read/copy credentials, edit `~/.claude/settings.json` or `~/.codex/config.toml`, auto-approve workspace trust, weaken PowerShell execution policy, or post secrets/tokens to plaintext `messages.jsonl`.
-6. **Upgrade skills cleanly:** `merc skill install` preserves existing non-empty files; pass `--force` to refresh `SKILL.md` and `references/*.md` after upgrading `merc`.
+6. **Default & recommended engine is `claude`:** always prefer `--engine claude` (default, or `--preset claude-dev`) for local workers. In Antigravity / non-Claude-Code hosts, `claude` works seamlessly with `--preset claude-dev`, `--worktree`, `merc send`, `merc msg watch --all`, and `merc close --cleanup-worktree` (no Claude Code `ListAgents` required). Use `--engine codex` or `--engine gemini` only when explicitly requested by the user or when Claude hits quota/rate-limit/outage.
+7. **Upgrade skills cleanly:** `merc skill install` preserves existing non-empty files; pass `--force` to refresh `SKILL.md` and `references/*.md` after upgrading `merc`.
 
 ## Quick cheatsheet
 
 ```bash
-# Claude worker (tmux, default engine)
-merc --owner <id> --controller lead open <worker> /path/to/repo -- --permission-mode bypassPermissions
+# Claude worker (default & recommended, tmux; supports --preset and --worktree)
+merc preset set claude-dev --engine claude -- --permission-mode bypassPermissions
+merc --owner <id> open <worker> --preset claude-dev --controller lead --worktree feat/task --dir /path/to/repo
 
-# Codex worker with preset + isolated worktree (flexible flag order before --)
+# Codex worker (only on explicit request or when Claude hits quota/rate-limit/outage)
 merc preset set codex-dev --engine codex -- --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
 merc --owner <id> open <worker> --preset codex-dev --controller lead --worktree feat/task --dir /path/to/repo
 
