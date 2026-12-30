@@ -58,16 +58,17 @@ irm https://download.hiq.earth/cli/merc/latest/install.ps1 | iex
 
 管理小弟的命令需要带 `--owner <controller-id>`（每个主控会话固定一个非秘密标识）。`open` / `resume` 在 `--` 之前支持任意顺序传递 `--engine`、`--controller`、`--dir`、`--preset`、`--worktree`（仅 `open`）；PowerShell 下请写 `'--'`。
 
-**快速起 Claude 会话（tmux）：**
+**快速起 Claude 会话（默认推荐，tmux + 预设 + 隔离 worktree）：**
 
 ```sh
 owner=$(uuidgen)
 
-merc --owner "$owner" --controller lead open worker-a /path/to/repo
+merc preset set claude-dev --engine claude -- --permission-mode bypassPermissions
+merc --owner "$owner" open worker-a --preset claude-dev --controller lead --worktree feat/demo --dir /path/to/repo
 merc --owner "$owner" send worker-a "Review PR #42 and report findings"
 merc --owner "$owner" msg watch --for lead --all
 merc --owner "$owner" read worker-a
-merc --owner "$owner" close worker-a
+merc --owner "$owner" close worker-a --cleanup-worktree
 ```
 
 随时执行 `tmux -L merc attach -t worker-a` 切进终端查看（`Ctrl-b` 再按 `d` 脱离）。

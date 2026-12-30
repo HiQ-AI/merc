@@ -23,9 +23,10 @@ On `open` and `resume`, `--engine`, `--controller`, `--dir`, `--preset`, and `--
 Presets live in `${MERC_CONFIG_DIR:-$HOME/.config/merc}/presets.json` (`%APPDATA%\merc\presets.json` on Windows); leading `~/` in preset args expands to `$HOME`:
 
 ```bash
+merc preset set claude-dev --engine claude -- --permission-mode bypassPermissions
 merc preset set codex-dev --engine codex -- -m gpt-6-luna --sandbox workspace-write --add-dir "$HOME/.local/state/merc"
 merc preset list
-merc preset show codex-dev
+merc preset show claude-dev
 merc preset rm codex-dev
 ```
 
